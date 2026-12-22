@@ -1,3 +1,5 @@
+mod python;
+
 use crate::model::{Graph, Id, Kind, Location, Relation, source_revision};
 use std::{
     collections::BTreeMap,
@@ -12,19 +14,28 @@ enum Language {
     Rust,
     TypeScript,
     Tsx,
+    JavaScript,
+    Python,
 }
 impl Language {
     fn name(self) -> &'static str {
         match self {
             Self::Rust => "Rust",
             Self::TypeScript | Self::Tsx => "TypeScript",
+            Self::JavaScript => "JavaScript",
+            Self::Python => "Python",
         }
+    }
+    fn is_ecma(self) -> bool {
+        matches!(self, Self::JavaScript | Self::TypeScript | Self::Tsx)
     }
     fn from_path(p: &Path) -> Option<Self> {
         match p.extension()?.to_str()? {
             "rs" => Some(Self::Rust),
             "ts" | "mts" | "cts" => Some(Self::TypeScript),
             "tsx" => Some(Self::Tsx),
+            "js" | "jsx" | "mjs" | "cjs" => Some(Self::JavaScript),
+            "py" => Some(Self::Python),
             _ => None,
         }
     }
@@ -53,7 +64,11 @@ impl EntryClass {
             "function_item"
             | "function_declaration"
             | "generator_function_declaration"
-            | "method_definition" => Self::Callable,
+            | "method_definition"
+            | "function_definition"
+            | "function_expression"
+            | "generator_function"
+            | "arrow_function" => Self::Callable,
             "struct_item"
             | "enum_item"
             | "trait_item"
@@ -61,7 +76,9 @@ impl EntryClass {
             | "class_declaration"
             | "interface_declaration"
             | "type_alias_declaration"
-            | "enum_declaration" => Self::Type,
+            | "enum_declaration"
+            | "class"
+            | "class_definition" => Self::Type,
             "mod_item" => Self::Module,
             _ => Self::Value,
         }
@@ -81,6 +98,10 @@ enum Import {
     Use(String),
     Mod(String),
     Relative(String),
+    Python {
+        module: String,
+        member: Option<String>,
+    },
 }
 #[derive(Default)]
 struct Analysis {
@@ -166,6 +187,96 @@ fn rust_use_paths(node: Node<'_>, source: &str, prefix: &str, result: &mut Vec<I
         }
     }
 }
+fn ecma_exports(root: Node<'_>, source: &str) -> std::collections::BTreeSet<String> {
+    let mut result = std::collections::BTreeSet::new();
+    for export in root.named_children(&mut root.walk()) {
+        if export.kind() != "export_statement" || export.child_by_field_name("source").is_some() {
+            continue;
+        }
+        for clause in export
+            .named_children(&mut export.walk())
+            .filter(|n| n.kind() == "export_clause")
+        {
+            for spec in clause
+                .named_children(&mut clause.walk())
+                .filter(|n| n.kind() == "export_specifier")
+            {
+                if let Some(name) = spec.child_by_field_name("name") {
+                    result.insert(value(name, source).to_owned());
+                }
+            }
+        }
+    }
+    result
+}
+fn ecma_call_import(n: Node<'_>, source: &str) -> Option<Import> {
+    let f = n.child_by_field_name("function")?;
+    if !matches!(value(f, source), "require" | "import") {
+        return None;
+    }
+    let args = n.child_by_field_name("arguments")?;
+    let mut cursor = args.walk();
+    let nodes: Vec<_> = args
+        .named_children(&mut cursor)
+        .filter(|n| n.kind() != "comment")
+        .collect();
+    let [arg] = nodes.as_slice() else {
+        return None;
+    };
+    if arg.kind() != "string" {
+        return None;
+    }
+    let name = value(*arg, source).trim_matches(['"', '\'']);
+    if name.starts_with("./") || name.starts_with("../") {
+        Some(Import::Relative(name.to_owned()))
+    } else {
+        None
+    }
+}
+fn ecma_export_definition(n: Node<'_>, source: &str) -> Option<Definition> {
+    let (name, rhs) =
+        if n.kind() == "export_statement" && n.parent().is_some_and(|p| p.kind() == "program") {
+            let rhs = n
+                .child_by_field_name("value")
+                .or_else(|| n.child_by_field_name("declaration"))?;
+            if !value(n, source).trim_start().starts_with("export default")
+                || rhs.child_by_field_name("name").is_some()
+            {
+                return None;
+            }
+            ("default".to_owned(), rhs)
+        } else if n.kind() == "assignment_expression"
+            && n.parent()
+                .and_then(|p| p.parent())
+                .is_some_and(|p| p.kind() == "program")
+        {
+            let left = n.child_by_field_name("left")?;
+            let name = value(left, source);
+            let name = if name == "module.exports" {
+                "default"
+            } else {
+                name.strip_prefix("module.exports.")
+                    .or_else(|| name.strip_prefix("exports."))?
+            };
+            if name.is_empty()
+                || !name
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+            {
+                return None;
+            }
+            (name.to_owned(), n.child_by_field_name("right")?)
+        } else {
+            return None;
+        };
+    Some(Definition {
+        name,
+        detail: format!("{} · syntactic export", rhs.kind()),
+        line: n.start_position().row + 1,
+        end_line: n.end_position().row + 1,
+        entry: Some(EntryClass::for_kind(rhs.kind())),
+    })
+}
 impl LanguageAdapter for TreeSitterAdapter {
     fn analyze(&self, source: &str, path: &Path) -> Result<Analysis, Box<dyn Error>> {
         let mut parser = Parser::new();
@@ -173,6 +284,8 @@ impl LanguageAdapter for TreeSitterAdapter {
             Language::Rust => tree_sitter_rust::LANGUAGE.into(),
             Language::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
             Language::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
+            Language::JavaScript => tree_sitter_javascript::LANGUAGE.into(),
+            Language::Python => tree_sitter_python::LANGUAGE.into(),
         };
         parser.set_language(&grammar)?;
         let tree = parser
@@ -181,6 +294,14 @@ impl LanguageAdapter for TreeSitterAdapter {
         let mut result = Analysis {
             syntax_error: tree.root_node().has_error(),
             ..Default::default()
+        };
+        if self.0 == Language::Python {
+            return Ok(python::analyze(tree.root_node(), source, path));
+        }
+        let exported = if self.0.is_ecma() {
+            ecma_exports(tree.root_node(), source)
+        } else {
+            Default::default()
         };
         let mut stack = vec![tree.root_node()];
         while let Some(n) = stack.pop() {
@@ -230,6 +351,15 @@ impl LanguageAdapter for TreeSitterAdapter {
                     result.imports.push(Import::Relative(s.to_owned()));
                 }
             }
+            if self.0.is_ecma() {
+                if kind == "call_expression" {
+                    if let Some(import) = ecma_call_import(n, source) {
+                        result.imports.push(import);
+                    }
+                } else if let Some(def) = ecma_export_definition(n, source) {
+                    result.definitions.push(def);
+                }
+            }
             let variable = kind == "variable_declarator"
                 && n.parent().and_then(|p| p.parent()).is_some_and(|p| {
                     matches!(p.kind(), "source_file" | "program" | "export_statement")
@@ -277,13 +407,24 @@ impl LanguageAdapter for TreeSitterAdapter {
                         None
                     }
                 } else {
-                    n.parent()
-                        .is_some_and(|p| {
-                            p.kind() == "export_statement"
-                                || (variable
-                                    && p.parent().is_some_and(|q| q.kind() == "export_statement"))
-                        })
-                        .then(|| EntryClass::for_kind(kind))
+                    let top = n.parent().is_some_and(|p| {
+                        p.kind() == "program"
+                            || (variable && p.parent().is_some_and(|q| q.kind() == "program"))
+                    });
+                    let explicit = n.parent().is_some_and(|p| {
+                        p.kind() == "export_statement"
+                            || (variable
+                                && p.parent().is_some_and(|q| q.kind() == "export_statement"))
+                    });
+                    (explicit || (top && exported.contains(&name))).then(|| {
+                        if variable {
+                            n.child_by_field_name("value")
+                                .map(|v| EntryClass::for_kind(v.kind()))
+                                .unwrap_or(EntryClass::Value)
+                        } else {
+                            EntryClass::for_kind(kind)
+                        }
+                    })
                 };
                 let comment = docs(n, source);
                 let detail = if comment.is_empty() {
@@ -340,7 +481,7 @@ fn module_candidates(base: &Path, rust: bool) -> Vec<PathBuf> {
             }
         }
         // Dotted basenames such as foo.test resolve as foo.test.ts, not foo.ts.
-        for ext in ["ts", "tsx", "mts", "cts"] {
+        for ext in ["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"] {
             let mut name = base.as_os_str().to_os_string();
             name.push(format!(".{ext}"));
             p.push(PathBuf::from(name));
@@ -381,6 +522,7 @@ fn resolve(
     let lookup = |base: &Path, rust| {
         let ids: Vec<_> = module_candidates(&normalize(base), rust)
             .into_iter()
+            .filter(|p| rust || Language::from_path(p).is_some_and(Language::is_ecma))
             .filter_map(|p| modules.get(&p).copied())
             .collect();
         // Rust ambiguity should not become a guessed dependency.
@@ -392,7 +534,18 @@ fn resolve(
     };
     match import {
         Import::Unresolved(_) => None,
-        Import::Relative(s) => lookup(&path.parent().unwrap_or(Path::new("")).join(s), false),
+        Import::Relative(s) => {
+            let base = normalize(&path.parent().unwrap_or(Path::new("")).join(s));
+            if Language::from_path(&base).is_some_and(Language::is_ecma)
+                && let Some(id) = modules.get(&base)
+            {
+                return Some(*id);
+            }
+            lookup(&base, false)
+        }
+        Import::Python { module, member } => {
+            python::resolve(path, module, member.as_deref(), modules, graph)
+        }
         Import::Mod(s) => lookup(&rust_module_dir(path).join(s), true),
         Import::Use(s) => {
             let prefix = s.split(['{', '*']).next()?.trim().trim_end_matches("::");
@@ -473,7 +626,21 @@ pub fn index(root: &Path) -> Result<Graph, Box<dyn Error>> {
         .filter_entry(|e| {
             !matches!(
                 e.file_name().to_str(),
-                Some(".git" | "target" | "node_modules" | "dist" | "build" | ".cande-cache")
+                Some(
+                    ".git"
+                        | "target"
+                        | "node_modules"
+                        | "dist"
+                        | "build"
+                        | ".cande-cache"
+                        | ".venv"
+                        | "venv"
+                        | "__pycache__"
+                        | "site-packages"
+                        | ".tox"
+                        | ".nox"
+                        | ".pytest_cache"
+                )
             )
         });
     let mut paths = Vec::new();

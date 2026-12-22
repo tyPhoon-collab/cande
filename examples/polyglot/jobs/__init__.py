@@ -1,0 +1,1 @@
+"""Small job-report example."""

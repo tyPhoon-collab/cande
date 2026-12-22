@@ -15,7 +15,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             entries = true;
         } else if arg == "--help" || arg == "-h" {
             println!(
-                "Usage: cande [PATH] [--json | --entries]\nBrowse Rust / TypeScript structure without modifying source files."
+                "Usage: cande [PATH] [--json | --entries]\nBrowse Rust / TypeScript / JavaScript / Python structure without modifying source files."
             );
             return Ok(());
         } else if arg.to_string_lossy().starts_with('-') {
