@@ -28,6 +28,7 @@ use std::{
 enum View {
     Structure,
     Entrypoints,
+    Interfaces,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -78,10 +79,10 @@ impl App {
         }
     }
     fn left_nodes(&self) -> Vec<Id> {
-        if self.view == View::Structure {
-            self.graph.child_modules(self.scope)
-        } else {
-            self.graph.entry_children(self.scope)
+        match self.view {
+            View::Structure => self.graph.child_modules(self.scope),
+            View::Entrypoints => self.graph.entry_children(self.scope),
+            View::Interfaces => self.graph.interface_children(self.scope),
         }
     }
     fn left_id(&self) -> Option<Id> {
@@ -91,6 +92,9 @@ impl App {
         let Some(id) = self.left_id() else {
             return Vec::new();
         };
+        if self.view == View::Interfaces {
+            return self.graph.interface_children(id);
+        }
         if self.graph.nodes[id].kind == Kind::EntryGroup {
             return self.graph.entry_children(id);
         }
@@ -166,6 +170,26 @@ impl App {
             if let Some(i) = self.left_nodes().iter().position(|&n| n == id) {
                 self.left = i;
             }
+        } else if matches!(
+            kind,
+            Kind::InterfaceGroup | Kind::Interface | Kind::InterfaceSite
+        ) {
+            self.switch(View::Interfaces);
+            let entry = if kind == Kind::InterfaceSite {
+                self.graph.interface_parent(id)
+            } else {
+                id
+            };
+            self.scope = self.graph.interface_parent(entry);
+            if let Some(i) = self.left_nodes().iter().position(|&n| n == entry) {
+                self.left = i;
+            }
+            if kind == Kind::InterfaceSite {
+                self.focus = 1;
+                if let Some(i) = self.middle_nodes().iter().position(|&n| n == id) {
+                    self.middle = i;
+                }
+            }
         } else if let Some(module) = self.graph.module_for(id) {
             self.switch(View::Structure);
             self.scope = self.graph.module_parent(module);
@@ -187,10 +211,13 @@ impl App {
         let Some(id) = self.left_id() else {
             return false;
         };
-        let children = if self.view == View::Structure {
-            self.graph.child_modules(id)
-        } else {
-            self.graph.entry_children(id)
+        let children = match self.view {
+            View::Structure => self.graph.child_modules(id),
+            View::Entrypoints => self.graph.entry_children(id),
+            View::Interfaces if self.graph.nodes[id].kind == Kind::InterfaceGroup => {
+                self.graph.interface_children(id)
+            }
+            View::Interfaces => vec![],
         };
         if children.is_empty() {
             return false;
@@ -275,10 +302,11 @@ impl App {
             KeyCode::Char('q') | KeyCode::Esc => return Action::Quit,
             KeyCode::Char('1') => self.switch(View::Structure),
             KeyCode::Char('2') => self.switch(View::Entrypoints),
-            KeyCode::Tab => self.switch(if self.view == View::Structure {
-                View::Entrypoints
-            } else {
-                View::Structure
+            KeyCode::Char('3') => self.switch(View::Interfaces),
+            KeyCode::Tab => self.switch(match self.view {
+                View::Structure => View::Entrypoints,
+                View::Entrypoints => View::Interfaces,
+                View::Interfaces => View::Structure,
             }),
             KeyCode::Char('/') => {
                 self.search = Some(String::new());
@@ -357,7 +385,11 @@ impl App {
                     && self.selected().is_some_and(|id| {
                         matches!(
                             self.graph.nodes[id].kind,
-                            Kind::Module | Kind::EntryGroup | Kind::Entrypoint
+                            Kind::Module
+                                | Kind::EntryGroup
+                                | Kind::Entrypoint
+                                | Kind::InterfaceGroup
+                                | Kind::Interface
                         )
                     })
                 {
@@ -458,10 +490,10 @@ impl App {
             ])
             .split(bounds);
         let root = &self.graph.nodes[0].name;
-        let view = if self.view == View::Structure {
-            "Structure"
-        } else {
-            "Entrypoints"
+        let view = match self.view {
+            View::Structure => "Structure",
+            View::Entrypoints => "Entrypoints",
+            View::Interfaces => "Interfaces",
         };
         frame.render_widget(
             Paragraph::new(vec![
@@ -472,10 +504,11 @@ impl App {
                         .add_modifier(Modifier::BOLD),
                 ),
                 Line::from(format!(
-                    "{} modules · {} symbols · {} entries · {} imports · {} warnings · {:.0?}",
+                    "{} modules · {} symbols · {} entries · {} interfaces · {} imports · {} warnings · {:.0?}",
                     self.graph.of_kind(Kind::Module).len(),
                     self.graph.of_kind(Kind::Symbol).len(),
                     self.graph.of_kind(Kind::Entrypoint).len(),
+                    self.graph.of_kind(Kind::Interface).len(),
                     self.graph
                         .edges
                         .iter()
@@ -507,7 +540,13 @@ impl App {
                 ])
                 .split(sections[1])
         };
-        let left_title = if self.view == View::Entrypoints {
+        let left_title = if self.view == View::Interfaces {
+            if self.scope == 0 {
+                "Interface protocols".to_owned()
+            } else {
+                self.graph.nodes[self.scope].name.clone()
+            }
+        } else if self.view == View::Entrypoints {
             if self.scope == 0 {
                 "Entry categories".to_owned()
             } else {
@@ -537,6 +576,8 @@ impl App {
                     } else {
                         "Entry & imported modules"
                     }
+                } else if self.view == View::Interfaces {
+                    "Interface evidence"
                 } else {
                     "Symbols & direct imports"
                 }
@@ -560,7 +601,7 @@ impl App {
             panes[2],
         );
         let footer = if self.status.is_empty() {
-            "h/j/k/l navigate · 1/2 views · / search · d/u dependencies · b back · e editor · r refresh · q quit"
+            "h/j/k/l navigate · 1/2/3 views · / search · d/u dependencies · b back · e editor · r refresh · q quit"
         } else {
             &self.status
         };
@@ -607,7 +648,9 @@ impl App {
                     Kind::Module => "mod",
                     Kind::Symbol => "sym",
                     Kind::Entrypoint => "api",
-                    Kind::EntryGroup => "grp",
+                    Kind::EntryGroup | Kind::InterfaceGroup => "grp",
+                    Kind::Interface => "if",
+                    Kind::InterfaceSite => "src",
                     _ => "file",
                 };
                 ListItem::new(Line::from(vec![
@@ -621,6 +664,8 @@ impl App {
                                 .map(|l| l.path.as_str())
                                 .unwrap_or("")
                         )
+                    } else if node.kind == Kind::InterfaceGroup {
+                        format!("{} ({})", node.name, self.graph.interface_children(i).len())
                     } else if node.kind == Kind::EntryGroup {
                         let label = if self.graph.entry_parent(i) == 0 {
                             node.name.as_str()
@@ -721,9 +766,12 @@ pub fn run(
     graph: Graph,
     elapsed: Duration,
     entries: bool,
+    interfaces: bool,
 ) -> Result<(), Box<dyn Error>> {
     let mut app = App::new(root, graph, elapsed);
-    if entries {
+    if interfaces {
+        app.switch(View::Interfaces);
+    } else if entries {
         app.switch(View::Entrypoints);
     }
     let mut term = enter()?;
@@ -780,6 +828,36 @@ mod tests {
         assert_eq!(a.left_id(), Some(group));
         a.jump(entry);
         assert_eq!(a.left_id(), Some(entry));
+        let mut t = Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+        t.draw(|f| a.draw(f)).unwrap();
+    }
+    #[test]
+    fn interface_navigation_render() {
+        let mut g = Graph::new("demo".into());
+        let group = g.add(
+            Kind::InterfaceGroup,
+            "MCP tools".into(),
+            String::new(),
+            None,
+        );
+        let ep = g.add(
+            Kind::Interface,
+            "read".into(),
+            "Input: PageArgs".into(),
+            None,
+        );
+        let site = g.add(Kind::InterfaceSite, "handler".into(), String::new(), None);
+        g.link(0, group, Relation::Contains);
+        g.link(group, ep, Relation::Contains);
+        g.link(ep, site, Relation::Contains);
+        let mut a = App::new(PathBuf::from("."), g, Duration::ZERO);
+        a.key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE));
+        assert_eq!(a.left_nodes(), vec![group]);
+        assert!(a.dive());
+        assert_eq!(a.left_id(), Some(ep));
+        assert_eq!(a.middle_nodes(), vec![site]);
+        a.jump(site);
+        assert_eq!(a.selected(), Some(site));
         let mut t = Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
         t.draw(|f| a.draw(f)).unwrap();
     }

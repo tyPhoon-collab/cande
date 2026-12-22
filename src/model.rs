@@ -11,6 +11,9 @@ pub enum Kind {
     Symbol,
     Entrypoint,
     EntryGroup,
+    InterfaceGroup,
+    Interface,
+    InterfaceSite,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -28,6 +31,14 @@ pub struct Evidence {
     pub value: String,
 }
 #[derive(Clone, Debug, Serialize)]
+pub struct InterfaceInfo {
+    pub protocol: String,
+    pub endpoint: String,
+    pub input: Option<String>,
+    pub output: Option<String>,
+    pub confidence: String,
+}
+#[derive(Clone, Debug, Serialize)]
 pub struct Node {
     pub id: Id,
     pub kind: Kind,
@@ -36,6 +47,10 @@ pub struct Node {
     pub location: Option<Location>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub evidence: Vec<Evidence>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interface: Option<InterfaceInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub site_role: Option<String>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub enum Relation {
@@ -95,6 +110,8 @@ impl Graph {
             detail,
             location,
             evidence: Vec::new(),
+            interface: None,
+            site_role: None,
         });
         id
     }
@@ -153,6 +170,37 @@ impl Graph {
             .find(|&i| self.nodes[i].kind == Kind::EntryGroup)
             .unwrap_or(0)
     }
+    pub fn interface_children(&self, id: Id) -> Vec<Id> {
+        let mut ids: Vec<_> = self
+            .outgoing(id, Relation::Contains)
+            .into_iter()
+            .filter(|&i| {
+                matches!(
+                    self.nodes[i].kind,
+                    Kind::InterfaceGroup | Kind::Interface | Kind::InterfaceSite
+                )
+            })
+            .collect();
+        ids.sort_by_key(|&i| {
+            let n = &self.nodes[i];
+            let rank = match n.site_role.as_deref() {
+                Some("handler" | "binding") => 0,
+                Some("contract") => 1,
+                Some("declare" | "expose") => 2,
+                Some("listener") => 3,
+                Some(_) => 4,
+                None => 0,
+            };
+            (rank, &n.name, i)
+        });
+        ids
+    }
+    pub fn interface_parent(&self, id: Id) -> Id {
+        self.incoming(id, Relation::Contains)
+            .into_iter()
+            .find(|&i| matches!(self.nodes[i].kind, Kind::InterfaceGroup | Kind::Interface))
+            .unwrap_or(0)
+    }
     pub fn child_modules(&self, id: Id) -> Vec<Id> {
         self.outgoing(id, Relation::Contains)
             .into_iter()
@@ -175,6 +223,12 @@ impl Graph {
                 .first()
                 .and_then(|id| self.module_for(*id));
         }
+        if self.nodes[id].kind == Kind::InterfaceSite {
+            return self
+                .outgoing(id, Relation::DefinedIn)
+                .into_iter()
+                .find(|&i| self.nodes[i].kind == Kind::Module);
+        }
         self.incoming(id, Relation::Contains)
             .into_iter()
             .find(|&i| self.nodes[i].kind == Kind::Module)
@@ -184,7 +238,12 @@ impl Graph {
         let mut hits: Vec<_> = self
             .nodes
             .iter()
-            .filter(|n| matches!(n.kind, Kind::Module | Kind::Symbol | Kind::Entrypoint))
+            .filter(|n| {
+                matches!(
+                    n.kind,
+                    Kind::Module | Kind::Symbol | Kind::Entrypoint | Kind::Interface
+                )
+            })
             .filter_map(|n| {
                 let hay = n.name.to_lowercase();
                 let rank = if hay == needle {

@@ -397,3 +397,147 @@ fn manifest_launch_discovery() {
     assert!(!nodes.iter().any(|n| n["name"] == "tools · dev"));
     assert!(!root.0.join("outside").exists());
 }
+
+#[test]
+fn static_interfaces_from_mixed_project() {
+    let root = Fixture(
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("interfaces-{}", std::process::id())),
+    );
+    fs::create_dir(&root.0).unwrap();
+    write(&root.0, "app/package.json", r#"{"name":"app"}"#);
+    write(
+        &root.0,
+        "app/protocol.ts",
+        r#"
+export const IPC = "app:request" as const;
+interface Invokes { ping: { args: [message:string]; result: string }; }
+type Invoke<K extends keyof Invokes> = (...args: Invokes[K]["args"])=>Promise<Invokes[K]["result"]>;
+export interface API { ping: Invoke<"ping">; }
+"#,
+    );
+    write(
+        &root.0,
+        "app/shared.ts",
+        "export { IPC, type API } from './protocol.js';",
+    );
+    write(
+        &root.0,
+        "app/main.ts",
+        r#"
+import {ipcMain} from 'electron';
+import {IPC} from './shared.js';
+ipcMain.handle(IPC, (event, op, ...args)=> op);
+ipcMain.on(IPC + ':scroll', (event, delta) => {});
+"#,
+    );
+    write(
+        &root.0,
+        "app/preload.ts",
+        r#"
+import {ipcRenderer, contextBridge} from 'electron';
+import {IPC as BASE, type API} from './protocol.js';
+const CHANNEL = BASE;
+const api: API = {
+ ping: (message:string) => ipcRenderer.invoke(CHANNEL, 'ping', message)
+};
+contextBridge.exposeInMainWorld('sample', api);
+ipcRenderer.send(CHANNEL + ':scroll', 1);
+function one() {const event = `${CHANNEL}:one`; ipcRenderer.on(event, cb);}
+function two() {const event = `${CHANNEL}:two`; ipcRenderer.on(event, cb);}
+ipcRenderer.invoke(dynamicChannel(), 'bad');
+function unrelated() { fake.invoke('not-ipc', 2); }
+"#,
+    );
+    write(&root.0, "other/package.json", r#"{"name":"other"}"#);
+    write(
+        &root.0,
+        "other/main.ts",
+        r#"import {ipcMain} from 'electron'; ipcMain.handle("app:request",()=>1);"#,
+    );
+    write(
+        &root.0,
+        "rust/src/mcp.rs",
+        r#"
+use rmcp::{tool, tool_router};
+use rmcp::handler::server::wrapper::Parameters;
+struct PageArgs { id: String, offset: Option<usize> }
+struct Server;
+#[tool_router]
+impl Server {
+    #[tool(description="Read page", name="read_page")]
+    async fn read(&self, Parameters(args): Parameters<PageArgs>) -> Result<CallToolResult, ToolError> { todo!() }
+    #[tool(description="List")]
+    fn overview(&self) -> String { String::new() }
+}
+"#,
+    );
+    write(&root.0, "not_mcp.rs", r#"#[tool] fn not_tool() {}"#);
+    let g = read_graph(&root.0);
+    assert_eq!(g, read_graph(&root.0));
+    let nodes = g["nodes"].as_array().unwrap();
+    let edges = g["edges"].as_array().unwrap();
+    let entries: Vec<_> = nodes.iter().filter(|n| n["kind"] == "Interface").collect();
+    let matching = |name: &str| {
+        entries
+            .iter()
+            .copied()
+            .find(|n| n["name"] == name)
+            .unwrap_or_else(|| panic!("missing {name}: {entries:?}"))
+    };
+    let sites = |n: &Value| {
+        edges
+            .iter()
+            .filter(|e| e["relation"] == "Contains" && e["from"] == n["id"])
+            .filter_map(|e| nodes.iter().find(|m| m["id"] == e["to"]))
+            .collect::<Vec<_>>()
+    };
+    let tool = matching("read_page");
+    assert_eq!(tool["interface"]["protocol"], "MCP tools");
+    assert!(
+        tool["interface"]["input"]
+            .as_str()
+            .unwrap()
+            .contains("Parameters<PageArgs>")
+    );
+    assert!(
+        sites(tool)
+            .iter()
+            .any(|s| s["site_role"] == "contract" && s["location"]["path"] == "rust/src/mcp.rs")
+    );
+    matching("overview");
+    let endpoints: Vec<_> = entries
+        .iter()
+        .copied()
+        .filter(|n| n["name"] == "app:request [invoke]")
+        .collect();
+    assert_eq!(endpoints.len(), 2);
+    assert!(
+        endpoints
+            .iter()
+            .any(|n| sites(n).iter().any(|s| s["site_role"] == "handler")
+                && sites(n).iter().any(|s| s["site_role"] == "caller")
+                && n["detail"].as_str().unwrap().contains("ping"))
+    );
+    let scroll = matching("app:request:scroll [to-main]");
+    assert_eq!(sites(scroll).len(), 2);
+    matching("app:request:one [to-renderer]");
+    matching("app:request:two [to-renderer]");
+    let bridge = matching("sample.ping");
+    assert_eq!(bridge["interface"]["input"], "[message:string]");
+    assert_eq!(bridge["interface"]["output"], "string");
+    assert!(
+        sites(bridge)
+            .iter()
+            .any(|s| s["site_role"] == "contract" && s["location"]["path"] == "app/protocol.ts")
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|n| n["name"].as_str().unwrap().contains("[unresolved]"))
+    );
+    assert!(
+        !entries
+            .iter()
+            .any(|n| n["name"] == "not_tool" || n["name"].as_str().unwrap().contains("not-ipc"))
+    );
+}

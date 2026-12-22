@@ -15,7 +15,7 @@ cargo test
 
 ## 操作
 
-- `1` / `2` / Tab: 構造 / エントリポイント候補（起動・関数・型・値・モジュールの分類、公開候補はソース単位で展開）
+- `1` / `2` / `3` / Tab: 構造 / エントリポイント候補（起動・関数・型・値・モジュールの分類、公開候補はソース単位で展開）/ インターフェース
 - `j` / `k`, `h` / `l`: 選択と階層移動
 - `Enter`: モジュールに入る、またはソースプレビューへ
 - `/`: ファジー検索 (上下キーで選択、Enterで移動)
@@ -40,3 +40,13 @@ JavaScript/TypeScript は相対ESM importと静的な相対require/import()、�
 Launch は構文上の入口のほか、共通の発見プロバイダーから構成ファイルに根拠のある入口を優先表示します。対応: package.json の main/bin と単純な node/tsx/ts-node/bun start/dev/serve、electron . の start、Cargo.toml の明示 [[bin]]、pyproject.toml の project.scripts/gui-scripts。設定から解決できない入口も未解決のまま表示します。
 
 TypeScript は同じディレクトリの tsconfig.json の明示 rootDir/outDir から出力パスに対応するソース候補を逆引きします。extends、複雑なビルド設定・bundler、include/exclude の完全な再現、実行時到達性や実際にビルドされた成果物の検証は未対応です。package main はライブラリの入口の場合もあります。ソース位置と構成ファイルのフィールド・行番号（特定できる場合）を記録し、変更検出時は再解析を促します。スクリプトを実行することはありません。
+
+## Interfaces (試作)
+
+`3` / `--interfaces` で外部・プロセス境界の構文上のインターフェースを探索できます。
+
+- Rust rmcp: `#[tool]` の名前・説明・関数シグネチャ、同一ファイルの入力構造体候補。実際の tools/list / JSON Schema は未検証。
+- Electron IPC: named import された ipcMain/ipcRenderer の呼び出し、webContents.send の構文候補。文字列・単純なconst・相対import／明示re-exportされたexport const・連結・テンプレート・条件分岐の静的値から、パッケージと方向別にチャンネルを照合。解決不能・複数値は候補と明示。
+- contextBridge: 公開オブジェクトのプロパティ、および直接参照された型の宣言位置。keyofマップを直接参照する単純なジェネリック関数型は入力／結果の宣言を辿ります。任意の型解決・実行時検証・呼び出しグラフは未対応。テストパスのIPCは別候補に分類します。
+
+各インターフェース下のソース位置を選択すると定義・送受信・型根拠を確認できます。フレームワーク固有の抽出は共通レコードに集約し、静的に特定できない関係は断定しません。

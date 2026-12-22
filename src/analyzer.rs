@@ -1,3 +1,4 @@
+mod interface;
 mod manifest;
 mod python;
 
@@ -109,6 +110,7 @@ struct Analysis {
     definitions: Vec<Definition>,
     imports: Vec<Import>,
     syntax_error: bool,
+    interfaces: interface::Facts,
 }
 trait LanguageAdapter {
     fn analyze(&self, source: &str, path: &Path) -> Result<Analysis, Box<dyn Error>>;
@@ -304,6 +306,7 @@ impl LanguageAdapter for TreeSitterAdapter {
         } else {
             Default::default()
         };
+        result.interfaces = interface::collect(self.0, tree.root_node(), source, path);
         let mut stack = vec![tree.root_node()];
         while let Some(n) = stack.pop() {
             let kind = n.kind();
@@ -668,6 +671,7 @@ pub fn index(root: &Path) -> Result<Graph, Box<dyn Error>> {
     let mut modules = BTreeMap::new();
     let mut groups = BTreeMap::new();
     let mut imports = Vec::new();
+    let mut interface_facts = BTreeMap::new();
     for abs in paths {
         let path = abs.strip_prefix(root)?.to_owned();
         let language = Language::from_path(&path).unwrap();
@@ -725,6 +729,7 @@ pub fn index(root: &Path) -> Result<Graph, Box<dyn Error>> {
         if a.syntax_error {
             graph.warnings.push(format!("Partial syntax tree: {label}"));
         }
+        interface_facts.insert(path.clone(), a.interfaces);
         for def in a.definitions {
             let loc = Location {
                 path: label.clone(),
@@ -793,6 +798,7 @@ pub fn index(root: &Path) -> Result<Graph, Box<dyn Error>> {
         }
     }
     manifest::index(root, manifests, &modules, &mut graph, &mut entry_groups);
+    interface::index(root, interface_facts, &modules, &mut graph);
     Ok(graph)
 }
 #[cfg(test)]
