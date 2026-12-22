@@ -1,5 +1,6 @@
 use crate::{
     analyzer,
+    changes::ChangeLens,
     highlight::PreviewCache,
     model::{Graph, Id, Kind, Relation},
 };
@@ -31,6 +32,7 @@ enum View {
     Structure,
     Entrypoints,
     Interfaces,
+    Changes,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -61,6 +63,7 @@ struct App {
     search_idx: usize,
     status: String,
     preview_cache: RefCell<PreviewCache>,
+    changes: Option<Result<ChangeLens, String>>,
 }
 impl App {
     fn new(root: PathBuf, graph: Graph, elapsed: Duration) -> Self {
@@ -80,6 +83,7 @@ impl App {
             search_idx: 0,
             status: String::new(),
             preview_cache: RefCell::new(PreviewCache::default()),
+            changes: None,
         }
     }
     fn left_nodes(&self) -> Vec<Id> {
@@ -87,6 +91,12 @@ impl App {
             View::Structure => self.graph.child_modules(self.scope),
             View::Entrypoints => self.graph.entry_children(self.scope),
             View::Interfaces => self.graph.interface_children(self.scope),
+            View::Changes => self
+                .changes
+                .as_ref()
+                .and_then(|r| r.as_ref().ok())
+                .map(|l| l.matches.keys().copied().collect())
+                .unwrap_or_default(),
         }
     }
     fn left_id(&self) -> Option<Id> {
@@ -96,6 +106,15 @@ impl App {
         let Some(id) = self.left_id() else {
             return Vec::new();
         };
+        if self.view == View::Changes {
+            return self
+                .changes
+                .as_ref()
+                .and_then(|r| r.as_ref().ok())
+                .and_then(|l| l.matches.get(&id))
+                .cloned()
+                .unwrap_or_default();
+        }
         if self.view == View::Interfaces {
             return self.graph.interface_children(id);
         }
@@ -153,6 +172,9 @@ impl App {
     }
     fn switch(&mut self, view: View) {
         self.view = view;
+        if view == View::Changes && self.changes.is_none() {
+            self.changes = Some(ChangeLens::load(&self.root, &self.graph));
+        }
         self.scope = 0;
         self.left = 0;
         self.focus = 0;
@@ -221,7 +243,7 @@ impl App {
             View::Interfaces if self.graph.nodes[id].kind == Kind::InterfaceGroup => {
                 self.graph.interface_children(id)
             }
-            View::Interfaces => vec![],
+            View::Interfaces | View::Changes => vec![],
         };
         if children.is_empty() {
             return false;
@@ -245,6 +267,11 @@ impl App {
         match analyzer::index(&self.root) {
             Ok(g) => {
                 self.graph = g;
+                self.changes = if self.view == View::Changes {
+                    Some(ChangeLens::load(&self.root, &self.graph))
+                } else {
+                    None
+                };
                 self.preview_cache.borrow_mut().reset();
                 self.elapsed = start.elapsed();
                 self.scope = 0;
@@ -259,7 +286,31 @@ impl App {
                             && n.location.as_ref().map(|l| (l.path.clone(), l.line)) == loc
                     })
                 {
-                    self.jump(n.id);
+                    if self.view == View::Changes {
+                        let id = n.id;
+                        let left = self.left_nodes();
+                        if let Some(i) = left.iter().position(|&x| x == id) {
+                            self.left = i;
+                        } else if let Some((i, site)) =
+                            left.iter().enumerate().find_map(|(i, &x)| {
+                                self.changes
+                                    .as_ref()?
+                                    .as_ref()
+                                    .ok()?
+                                    .matches
+                                    .get(&x)?
+                                    .iter()
+                                    .position(|&s| s == id)
+                                    .map(|s| (i, s))
+                            })
+                        {
+                            self.left = i;
+                            self.focus = 1;
+                            self.middle = site;
+                        }
+                    } else {
+                        self.jump(n.id);
+                    }
                 }
                 self.status = "Re-indexed from source (manual refresh)".into();
             }
@@ -308,10 +359,12 @@ impl App {
             KeyCode::Char('1') => self.switch(View::Structure),
             KeyCode::Char('2') => self.switch(View::Entrypoints),
             KeyCode::Char('3') => self.switch(View::Interfaces),
+            KeyCode::Char('4') => self.switch(View::Changes),
             KeyCode::Tab => self.switch(match self.view {
                 View::Structure => View::Entrypoints,
                 View::Entrypoints => View::Interfaces,
-                View::Interfaces => View::Structure,
+                View::Interfaces => View::Changes,
+                View::Changes => View::Structure,
             }),
             KeyCode::Char('/') => {
                 self.search = Some(String::new());
@@ -408,7 +461,7 @@ impl App {
                 }
             }
             KeyCode::Char('e') => {
-                if let Some(id) = self.selected() {
+                if let Some(id) = self.preview_target() {
                     return Action::Editor(id);
                 }
             }
@@ -417,8 +470,32 @@ impl App {
         }
         Action::None
     }
+    fn preview_target(&self) -> Option<Id> {
+        let id = self.selected()?;
+        if self.view == View::Changes && self.graph.nodes[id].kind == Kind::Interface {
+            return self
+                .changes
+                .as_ref()?
+                .as_ref()
+                .ok()?
+                .matches
+                .get(&id)?
+                .first()
+                .copied();
+        }
+        Some(id)
+    }
     fn preview(&self) -> Vec<Line<'static>> {
-        let Some(id) = self.selected() else {
+        let Some(id) = self.preview_target() else {
+            if self.view == View::Changes {
+                return vec![
+                    Line::from(self.change_summary()),
+                    Line::from(
+                        "Current-side line overlap only. Removed interfaces and indirect impacts are not detected.",
+                    ),
+                    Line::from("Press r to refresh; 3 for all interfaces."),
+                ];
+            }
             return vec![Line::from("No matching source modules.")];
         };
         let node = &self.graph.nodes[id];
@@ -432,6 +509,17 @@ impl App {
             Line::from(format!("{:?} · {}", node.kind, node.detail)),
             Line::from(""),
         ];
+        if self.view == View::Changes {
+            if let Some(entry) = self.left_id() {
+                lines.push(Line::from(format!(
+                    "Interface: {}",
+                    self.graph.nodes[entry].name
+                )));
+            }
+            lines.push(Line::from(
+                "Current-side changed-line evidence (not proof of API or runtime change).",
+            ));
+        }
         if !node.evidence.is_empty() {
             lines.push(Line::from("Configuration evidence:"));
             for e in &node.evidence {
@@ -456,6 +544,33 @@ impl App {
             )));
         }
         if let Some(loc) = &node.location {
+            let ranges = if self.view == View::Changes {
+                self.changes
+                    .as_ref()
+                    .and_then(|r| r.as_ref().ok())
+                    .map(|l| l.ranges_for(loc))
+                    .unwrap_or_default()
+            } else {
+                vec![]
+            };
+            if !ranges.is_empty() {
+                lines.push(Line::from(format!(
+                    "Edited lines: {}",
+                    ranges
+                        .iter()
+                        .take(8)
+                        .map(|(a, b)| if a == b {
+                            a.to_string()
+                        } else {
+                            format!("{a}–{b}")
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )));
+                if ranges.len() > 8 {
+                    lines.push(Line::from(format!("+{} more ranges", ranges.len() - 8)));
+                }
+            }
             lines.push(Line::from(format!(
                 "{}:{}–{}",
                 loc.path, loc.line, loc.end_line
@@ -468,8 +583,8 @@ impl App {
                         &loc.path,
                         revision,
                         &src,
-                        loc.line,
-                        loc.end_line,
+                        ranges.first().map_or(loc.line, |r| r.0),
+                        ranges.first().map_or(loc.end_line, |r| r.1),
                     ));
                 }
                 Ok(_) => lines.push(Line::from(
@@ -479,6 +594,20 @@ impl App {
             }
         }
         lines
+    }
+    fn change_summary(&self) -> String {
+        match &self.changes {
+            Some(Ok(l)) => format!(
+                "HEAD→worktree · {} files · {} IF matches · {} unindexed · {} stale · {} no-current",
+                l.files,
+                l.matches.len(),
+                l.unindexed,
+                l.stale,
+                l.without_current_lines
+            ),
+            Some(Err(e)) => format!("Git change lens unavailable: {e}"),
+            None => "Git change lens not loaded".into(),
+        }
     }
     fn draw(&self, frame: &mut Frame) {
         let bounds = frame.area();
@@ -495,6 +624,7 @@ impl App {
             View::Structure => "Structure",
             View::Entrypoints => "Entrypoints",
             View::Interfaces => "Interfaces",
+            View::Changes => "Change lens",
         };
         frame.render_widget(
             Paragraph::new(vec![
@@ -504,7 +634,7 @@ impl App {
                         .fg(Color::Cyan)
                         .add_modifier(Modifier::BOLD),
                 ),
-                Line::from(format!(
+                if self.view == View::Changes { Line::from(self.change_summary()) } else { Line::from(format!(
                     "{} modules · {} symbols · {} entries · {} interfaces · {} imports · {} warnings · {:.0?}",
                     self.graph.of_kind(Kind::Module).len(),
                     self.graph.of_kind(Kind::Symbol).len(),
@@ -517,7 +647,7 @@ impl App {
                         .count(),
                     self.graph.warnings.len(),
                     self.elapsed
-                )),
+                )) },
             ])
             .block(Block::default().borders(Borders::BOTTOM)),
             sections[0],
@@ -541,7 +671,9 @@ impl App {
                 ])
                 .split(sections[1])
         };
-        let left_title = if self.view == View::Interfaces {
+        let left_title = if self.view == View::Changes {
+            "Changed interfaces".to_owned()
+        } else if self.view == View::Interfaces {
             if self.scope == 0 {
                 "Interface protocols".to_owned()
             } else {
@@ -577,6 +709,8 @@ impl App {
                     } else {
                         "Entry & imported modules"
                     }
+                } else if self.view == View::Changes {
+                    "Changed evidence"
                 } else if self.view == View::Interfaces {
                     "Interface evidence"
                 } else {
@@ -602,7 +736,7 @@ impl App {
             panes[2],
         );
         let footer = if self.status.is_empty() {
-            "h/j/k/l navigate · 1/2/3 views · / search · d/u dependencies · b back · e editor · r refresh · q quit"
+            "h/j/k/l navigate · 1/2/3/4 views · / search · d/u dependencies · b back · e editor · r refresh · q quit"
         } else {
             &self.status
         };
@@ -768,9 +902,12 @@ pub fn run(
     elapsed: Duration,
     entries: bool,
     interfaces: bool,
+    changes: bool,
 ) -> Result<(), Box<dyn Error>> {
     let mut app = App::new(root, graph, elapsed);
-    if interfaces {
+    if changes {
+        app.switch(View::Changes);
+    } else if interfaces {
         app.switch(View::Interfaces);
     } else if entries {
         app.switch(View::Entrypoints);
