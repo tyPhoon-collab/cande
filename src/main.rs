@@ -1,4 +1,5 @@
 mod analyzer;
+mod highlight;
 mod model;
 mod tui;
 

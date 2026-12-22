@@ -1,5 +1,6 @@
 use crate::{
     analyzer,
+    highlight::PreviewCache,
     model::{Graph, Id, Kind, Relation},
 };
 use crossterm::{
@@ -16,6 +17,7 @@ use ratatui::{
     widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap},
 };
 use std::{
+    cell::RefCell,
     error::Error,
     fs,
     io::{self, Stdout},
@@ -58,6 +60,7 @@ struct App {
     search: Option<String>,
     search_idx: usize,
     status: String,
+    preview_cache: RefCell<PreviewCache>,
 }
 impl App {
     fn new(root: PathBuf, graph: Graph, elapsed: Duration) -> Self {
@@ -76,6 +79,7 @@ impl App {
             search: None,
             search_idx: 0,
             status: String::new(),
+            preview_cache: RefCell::new(PreviewCache::default()),
         }
     }
     fn left_nodes(&self) -> Vec<Id> {
@@ -241,6 +245,7 @@ impl App {
         match analyzer::index(&self.root) {
             Ok(g) => {
                 self.graph = g;
+                self.preview_cache.borrow_mut().reset();
                 self.elapsed = start.elapsed();
                 self.scope = 0;
                 self.left = 0;
@@ -458,18 +463,14 @@ impl App {
             lines.push(Line::from(""));
             match fs::read_to_string(self.root.join(&loc.path)) {
                 Ok(src) if self.graph.source_is_current(&loc.path, &src) => {
-                    for (i, line) in src
-                        .lines()
-                        .enumerate()
-                        .skip(loc.line.saturating_sub(1))
-                        .take((loc.end_line - loc.line + 1).clamp(1, 400))
-                    {
-                        lines.push(Line::from(format!(
-                            "{:>4}  {}",
-                            i + 1,
-                            line.replace('\t', "    ")
-                        )))
-                    }
+                    let revision = self.graph.source_revisions[&loc.path];
+                    lines.extend(self.preview_cache.borrow_mut().render(
+                        &loc.path,
+                        revision,
+                        &src,
+                        loc.line,
+                        loc.end_line,
+                    ));
                 }
                 Ok(_) => lines.push(Line::from(
                     "Source changed since indexing. Press r to refresh.",

@@ -11,8 +11,8 @@ use std::{
 };
 use tree_sitter::{Node, Parser};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Language {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Language {
     Rust,
     TypeScript,
     Tsx,
@@ -20,7 +20,7 @@ enum Language {
     Python,
 }
 impl Language {
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Rust => "Rust",
             Self::TypeScript | Self::Tsx => "TypeScript",
@@ -31,7 +31,7 @@ impl Language {
     fn is_ecma(self) -> bool {
         matches!(self, Self::JavaScript | Self::TypeScript | Self::Tsx)
     }
-    fn from_path(p: &Path) -> Option<Self> {
+    pub(crate) fn from_path(p: &Path) -> Option<Self> {
         match p.extension()?.to_str()? {
             "rs" => Some(Self::Rust),
             "ts" | "mts" | "cts" => Some(Self::TypeScript),
