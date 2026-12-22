@@ -81,7 +81,7 @@ impl App {
         if self.view == View::Structure {
             self.graph.child_modules(self.scope)
         } else {
-            self.graph.of_kind(Kind::Entrypoint)
+            self.graph.entry_children(self.scope)
         }
     }
     fn left_id(&self) -> Option<Id> {
@@ -91,6 +91,9 @@ impl App {
         let Some(id) = self.left_id() else {
             return Vec::new();
         };
+        if self.graph.nodes[id].kind == Kind::EntryGroup {
+            return self.graph.entry_children(id);
+        }
         let Some(module) = self.graph.module_for(id) else {
             return Vec::new();
         };
@@ -151,8 +154,9 @@ impl App {
     }
     fn jump(&mut self, id: Id) {
         let kind = self.graph.nodes[id].kind;
-        if kind == Kind::Entrypoint {
+        if matches!(kind, Kind::Entrypoint | Kind::EntryGroup) {
             self.switch(View::Entrypoints);
+            self.scope = self.graph.entry_parent(id);
             if let Some(i) = self.left_nodes().iter().position(|&n| n == id) {
                 self.left = i;
             }
@@ -171,13 +175,18 @@ impl App {
         }
     }
     fn dive(&mut self) -> bool {
-        if self.view != View::Structure || self.focus != 0 {
+        if self.focus != 0 {
             return false;
         }
         let Some(id) = self.left_id() else {
             return false;
         };
-        if self.graph.child_modules(id).is_empty() {
+        let children = if self.view == View::Structure {
+            self.graph.child_modules(id)
+        } else {
+            self.graph.entry_children(id)
+        };
+        if children.is_empty() {
             return false;
         }
         self.scope = id;
@@ -191,6 +200,7 @@ impl App {
             (
                 n.kind,
                 n.name.clone(),
+                (n.kind == Kind::EntryGroup).then(|| n.detail.clone()),
                 n.location.as_ref().map(|l| (l.path.clone(), l.line)),
             )
         });
@@ -203,10 +213,11 @@ impl App {
                 self.left = 0;
                 self.reset_detail();
                 self.focus = 0;
-                if let Some((kind, name, loc)) = current
+                if let Some((kind, name, group_detail, loc)) = current
                     && let Some(n) = self.graph.nodes.iter().find(|n| {
                         n.kind == kind
                             && n.name == name
+                            && group_detail.as_ref().is_none_or(|d| d == &n.detail)
                             && n.location.as_ref().map(|l| (l.path.clone(), l.line)) == loc
                     })
                 {
@@ -315,11 +326,11 @@ impl App {
                 }
             }
             KeyCode::Char('d') | KeyCode::Char('u') => {
-                if let Some(id) = self.selected()
-                    && let Some(module) = self.graph.module_for(id)
-                {
-                    self.jump(module);
-                }
+                let Some(module) = self.selected().and_then(|id| self.graph.module_for(id)) else {
+                    self.status = "Select a source entry or module first".into();
+                    return Action::None;
+                };
+                self.jump(module);
                 self.mode = if key.code == KeyCode::Char('d') {
                     Mode::DependsOn
                 } else {
@@ -337,9 +348,12 @@ impl App {
             KeyCode::Enter => {
                 if self.dive() {
                 } else if self.focus == 1
-                    && self
-                        .selected()
-                        .is_some_and(|id| self.graph.nodes[id].kind == Kind::Module)
+                    && self.selected().is_some_and(|id| {
+                        matches!(
+                            self.graph.nodes[id].kind,
+                            Kind::Module | Kind::EntryGroup | Kind::Entrypoint
+                        )
+                    })
                 {
                     self.jump(self.selected().unwrap());
                 } else {
@@ -472,7 +486,11 @@ impl App {
                 .split(sections[1])
         };
         let left_title = if self.view == View::Entrypoints {
-            "Entry candidates".to_owned()
+            if self.scope == 0 {
+                "Entry categories".to_owned()
+            } else {
+                self.graph.nodes[self.scope].name.clone()
+            }
         } else if self.scope == 0 {
             "Modules".to_owned()
         } else {
@@ -489,7 +507,14 @@ impl App {
         let title = match self.mode {
             Mode::Overview => {
                 if self.view == View::Entrypoints {
-                    "Entry & imported modules"
+                    if self
+                        .left_id()
+                        .is_some_and(|id| self.graph.nodes[id].kind == Kind::EntryGroup)
+                    {
+                        "Contents"
+                    } else {
+                        "Entry & imported modules"
+                    }
                 } else {
                     "Symbols & direct imports"
                 }
@@ -560,6 +585,7 @@ impl App {
                     Kind::Module => "mod",
                     Kind::Symbol => "sym",
                     Kind::Entrypoint => "api",
+                    Kind::EntryGroup => "grp",
                     _ => "file",
                 };
                 ListItem::new(Line::from(vec![
@@ -573,6 +599,16 @@ impl App {
                                 .map(|l| l.path.as_str())
                                 .unwrap_or("")
                         )
+                    } else if node.kind == Kind::EntryGroup {
+                        let label = if self.graph.entry_parent(i) == 0 {
+                            node.name.as_str()
+                        } else {
+                            Path::new(&node.name)
+                                .file_name()
+                                .and_then(|p| p.to_str())
+                                .unwrap_or(&node.name)
+                        };
+                        format!("{label} ({})", self.graph.entry_children(i).len())
                     } else {
                         node.name.clone()
                     }),
@@ -653,8 +689,16 @@ fn open_editor(root: &Path, graph: &Graph, id: Id) -> Result<(), Box<dyn Error>>
     }
     Ok(())
 }
-pub fn run(root: PathBuf, graph: Graph, elapsed: Duration) -> Result<(), Box<dyn Error>> {
+pub fn run(
+    root: PathBuf,
+    graph: Graph,
+    elapsed: Duration,
+    entries: bool,
+) -> Result<(), Box<dyn Error>> {
     let mut app = App::new(root, graph, elapsed);
+    if entries {
+        app.switch(View::Entrypoints);
+    }
     let mut term = enter()?;
     let result = (|| -> Result<(), Box<dyn Error>> {
         loop {
@@ -680,6 +724,38 @@ pub fn run(root: PathBuf, graph: Graph, elapsed: Duration) -> Result<(), Box<dyn
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn grouped_entry_navigation() {
+        let mut g = Graph::new("demo".into());
+        let module = g.add(Kind::Module, "source".into(), String::new(), None);
+        let symbol = g.add(Kind::Symbol, "run".into(), String::new(), None);
+        let group = g.add(Kind::EntryGroup, "Callable".into(), String::new(), None);
+        let folder = g.add(Kind::EntryGroup, "source.rs".into(), String::new(), None);
+        let entry = g.add(Kind::Entrypoint, "run".into(), String::new(), None);
+        g.link(0, group, Relation::Contains);
+        g.link(group, folder, Relation::Contains);
+        g.link(folder, entry, Relation::Contains);
+        g.link(0, module, Relation::Contains);
+        g.link(module, symbol, Relation::Contains);
+        g.link(entry, symbol, Relation::Exposes);
+        let mut a = App::new(PathBuf::from("."), g, Duration::ZERO);
+        a.switch(View::Entrypoints);
+        assert_eq!(a.left_nodes(), vec![group]);
+        assert_eq!(a.middle_nodes(), vec![folder]);
+        assert!(a.dive());
+        assert_eq!(a.left_nodes(), vec![folder]);
+        assert!(a.dive());
+        assert_eq!(a.left_nodes(), vec![entry]);
+        assert_eq!(a.middle_nodes(), vec![symbol, module]);
+        a.key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE));
+        assert_eq!(a.left_id(), Some(folder));
+        a.key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE));
+        assert_eq!(a.left_id(), Some(group));
+        a.jump(entry);
+        assert_eq!(a.left_id(), Some(entry));
+        let mut t = Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+        t.draw(|f| a.draw(f)).unwrap();
+    }
     #[test]
     fn navigation_search_and_render() {
         let mut g = Graph::new("demo".into());

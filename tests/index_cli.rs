@@ -85,6 +85,32 @@ fn deterministic_mixed_repository() {
             .iter()
             .any(|n| n["kind"] == "Entrypoint" && n["name"].as_str().unwrap().starts_with("run"))
     );
+    for (name, path) in [
+        ("1 Launch", "src/main.rs"),
+        ("2 Callables", "web/index.ts"),
+        ("3 Types", "src/alpha.rs"),
+        ("4 Values", "web/lib/x.ts"),
+    ] {
+        let group = nodes
+            .iter()
+            .find(|n| n["kind"] == "EntryGroup" && n["name"] == name)
+            .unwrap();
+        let entry = nodes
+            .iter()
+            .find(|n| n["kind"] == "Entrypoint" && n["location"]["path"] == path)
+            .unwrap();
+        let contains = |from: &Value, to: &Value| {
+            edges
+                .iter()
+                .any(|e| e["relation"] == "Contains" && &e["from"] == from && &e["to"] == to)
+        };
+        assert!(
+            contains(&group["id"], &entry["id"])
+                || nodes.iter().any(|n| n["kind"] == "EntryGroup"
+                    && contains(&group["id"], &n["id"])
+                    && contains(&n["id"], &entry["id"]))
+        );
+    }
     assert!(nodes.iter().all(|n| {
         !n["location"]["path"]
             .as_str()

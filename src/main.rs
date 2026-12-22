@@ -7,12 +7,15 @@ use std::{env, error::Error, path::PathBuf, time::Instant};
 fn main() -> Result<(), Box<dyn Error>> {
     let mut root = None;
     let mut json = false;
+    let mut entries = false;
     for arg in env::args_os().skip(1) {
         if arg == "--json" {
             json = true;
+        } else if arg == "--entries" {
+            entries = true;
         } else if arg == "--help" || arg == "-h" {
             println!(
-                "Usage: cande [PATH] [--json]\nBrowse Rust / TypeScript structure without modifying source files."
+                "Usage: cande [PATH] [--json | --entries]\nBrowse Rust / TypeScript structure without modifying source files."
             );
             return Ok(());
         } else if arg.to_string_lossy().starts_with('-') {
@@ -20,6 +23,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         } else if root.replace(PathBuf::from(arg)).is_some() {
             return Err("Expected at most one project path".into());
         }
+    }
+    if json && entries {
+        return Err("--json and --entries cannot be combined".into());
     }
     let root = root.unwrap_or(env::current_dir()?).canonicalize()?;
     let start = Instant::now();
@@ -29,6 +35,6 @@ fn main() -> Result<(), Box<dyn Error>> {
         eprintln!("Indexed in {:?}", start.elapsed());
         return Ok(());
     }
-    tui::run(root, graph, start.elapsed())?;
+    tui::run(root, graph, start.elapsed(), entries)?;
     Ok(())
 }

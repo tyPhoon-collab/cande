@@ -7,6 +7,7 @@ Software Twin の読み取り専用ブラウザ。ソースコードから決定
 ```sh
 cargo run -- /path/to/project
 cargo run -- /path/to/project --json
+cargo run -- /path/to/project --entries
 cargo test
 ```
 
@@ -14,7 +15,7 @@ cargo test
 
 ## 操作
 
-- `1` / `2` / Tab: 構造 / エントリポイント候補
+- `1` / `2` / Tab: 構造 / エントリポイント候補（起動・関数・型・値・モジュールの分類、公開候補はソース単位で展開）
 - `j` / `k`, `h` / `l`: 選択と階層移動
 - `Enter`: モジュールに入る、またはソースプレビューへ
 - `/`: ファジー検索 (上下キーで選択、Enterで移動)

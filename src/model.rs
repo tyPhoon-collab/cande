@@ -10,6 +10,7 @@ pub enum Kind {
     File,
     Symbol,
     Entrypoint,
+    EntryGroup,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -126,6 +127,21 @@ impl Graph {
             }
         }
         result
+    }
+    pub fn entry_children(&self, id: Id) -> Vec<Id> {
+        let mut ids: Vec<_> = self
+            .outgoing(id, Relation::Contains)
+            .into_iter()
+            .filter(|&i| matches!(self.nodes[i].kind, Kind::EntryGroup | Kind::Entrypoint))
+            .collect();
+        ids.sort_by_key(|&i| (&self.nodes[i].name, i));
+        ids
+    }
+    pub fn entry_parent(&self, id: Id) -> Id {
+        self.incoming(id, Relation::Contains)
+            .into_iter()
+            .find(|&i| self.nodes[i].kind == Kind::EntryGroup)
+            .unwrap_or(0)
     }
     pub fn child_modules(&self, id: Id) -> Vec<Id> {
         self.outgoing(id, Relation::Contains)

@@ -30,13 +30,50 @@ impl Language {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum EntryClass {
+    Launch,
+    Callable,
+    Type,
+    Value,
+    Module,
+}
+impl EntryClass {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Launch => "1 Launch",
+            Self::Callable => "2 Callables",
+            Self::Type => "3 Types",
+            Self::Value => "4 Values",
+            Self::Module => "5 Modules",
+        }
+    }
+    fn for_kind(kind: &str) -> Self {
+        match kind {
+            "function_item"
+            | "function_declaration"
+            | "generator_function_declaration"
+            | "method_definition" => Self::Callable,
+            "struct_item"
+            | "enum_item"
+            | "trait_item"
+            | "type_item"
+            | "class_declaration"
+            | "interface_declaration"
+            | "type_alias_declaration"
+            | "enum_declaration" => Self::Type,
+            "mod_item" => Self::Module,
+            _ => Self::Value,
+        }
+    }
+}
 #[derive(Debug)]
 struct Definition {
     name: String,
     detail: String,
     line: usize,
     end_line: usize,
-    entry: bool,
+    entry: Option<EntryClass>,
 }
 #[derive(Debug)]
 enum Import {
@@ -232,13 +269,21 @@ impl LanguageAdapter for TreeSitterAdapter {
                         && n.parent().is_some_and(|p| p.kind() == "source_file")
                         && (path.file_stem().is_some_and(|s| s == "main")
                             || path.components().any(|c| c.as_os_str() == "bin"));
-                    main || public
+                    if main {
+                        Some(EntryClass::Launch)
+                    } else if public {
+                        Some(EntryClass::for_kind(kind))
+                    } else {
+                        None
+                    }
                 } else {
-                    n.parent().is_some_and(|p| {
-                        p.kind() == "export_statement"
-                            || (variable
-                                && p.parent().is_some_and(|q| q.kind() == "export_statement"))
-                    })
+                    n.parent()
+                        .is_some_and(|p| {
+                            p.kind() == "export_statement"
+                                || (variable
+                                    && p.parent().is_some_and(|q| q.kind() == "export_statement"))
+                        })
+                        .then(|| EntryClass::for_kind(kind))
                 };
                 let comment = docs(n, source);
                 let detail = if comment.is_empty() {
@@ -418,6 +463,8 @@ pub fn index(root: &Path) -> Result<Graph, Box<dyn Error>> {
             .to_string_lossy()
             .into_owned(),
     );
+    let mut entry_groups = BTreeMap::<EntryClass, Id>::new();
+    let mut entry_modules = BTreeMap::<(EntryClass, String), Id>::new();
     let mut builder = ignore::WalkBuilder::new(root);
     builder
         .require_git(false)
@@ -517,15 +564,39 @@ pub fn index(root: &Path) -> Result<Graph, Box<dyn Error>> {
             );
             graph.link(module, s, Relation::Contains);
             graph.link(s, file, Relation::DefinedIn);
-            if def.entry {
+            if let Some(class) = def.entry {
                 let e = graph.add(
                     Kind::Entrypoint,
                     format!("{} · {}", def.name, label),
-                    "Statically detected public API or main; not a runtime reachability claim"
-                        .into(),
+                    format!(
+                        "{}; syntax-only candidate, not a runtime reachability claim",
+                        class.label()
+                    ),
                     Some(loc),
                 );
-                graph.link(0, e, Relation::Contains);
+                let category = *entry_groups.entry(class).or_insert_with(|| {
+                    let id = graph.add(Kind::EntryGroup, class.label().into(),
+                        "Syntax-based grouping; public visibility does not prove external reachability.".into(), None);
+                    graph.link(0, id, Relation::Contains);
+                    id
+                });
+                let parent = if class == EntryClass::Launch {
+                    category
+                } else {
+                    *entry_modules
+                        .entry((class, label.clone()))
+                        .or_insert_with(|| {
+                            let id = graph.add(
+                                Kind::EntryGroup,
+                                label.clone(),
+                                format!("{} in {label}", class.label()),
+                                None,
+                            );
+                            graph.link(category, id, Relation::Contains);
+                            id
+                        })
+                };
+                graph.link(parent, e, Relation::Contains);
                 graph.link(e, s, Relation::Exposes);
             }
         }
@@ -559,8 +630,16 @@ mod tests {
                 Path::new("src/main.rs"),
             )
             .unwrap();
-        assert!(a.definitions.iter().any(|x| x.name == "main" && x.entry));
-        assert!(a.definitions.iter().any(|x| x.name == "S" && x.entry));
+        assert!(
+            a.definitions
+                .iter()
+                .any(|x| x.name == "main" && x.entry == Some(EntryClass::Launch))
+        );
+        assert!(
+            a.definitions
+                .iter()
+                .any(|x| x.name == "S" && x.entry == Some(EntryClass::Type))
+        );
         assert_eq!(a.imports.len(), 2);
         let nested = TreeSitterAdapter(Language::Rust)
             .analyze("mod tests { use super::*; }", Path::new("src/foo.rs"))
@@ -575,8 +654,16 @@ mod tests {
                 Path::new("index.ts"),
             )
             .unwrap();
-        assert!(a.definitions.iter().any(|d| d.name == "f" && d.entry));
-        assert!(a.definitions.iter().any(|d| d.name == "k" && d.entry));
+        assert!(
+            a.definitions
+                .iter()
+                .any(|d| d.name == "f" && d.entry == Some(EntryClass::Callable))
+        );
+        assert!(
+            a.definitions
+                .iter()
+                .any(|d| d.name == "k" && d.entry == Some(EntryClass::Value))
+        );
         assert!(matches!(&a.imports[0],Import::Relative(s) if s=="./x"));
     }
     #[test]
