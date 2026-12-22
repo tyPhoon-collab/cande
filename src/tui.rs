@@ -1,0 +1,700 @@
+use crate::{
+    analyzer,
+    model::{Graph, Id, Kind, Relation},
+};
+use crossterm::{
+    event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
+    execute,
+    terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
+};
+use ratatui::{
+    Frame, Terminal,
+    backend::CrosstermBackend,
+    layout::{Constraint, Direction, Layout, Rect},
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
+    widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap},
+};
+use std::{
+    error::Error,
+    fs,
+    io::{self, Stdout},
+    path::{Path, PathBuf},
+    process::Command,
+    time::{Duration, Instant},
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum View {
+    Structure,
+    Entrypoints,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Overview,
+    DependsOn,
+    UsedBy,
+}
+#[derive(Clone, Copy)]
+enum Action {
+    None,
+    Quit,
+    Editor(Id),
+}
+
+struct App {
+    root: PathBuf,
+    graph: Graph,
+    elapsed: Duration,
+    view: View,
+    mode: Mode,
+    left: usize,
+    middle: usize,
+    focus: usize,
+    scroll: u16,
+    scope: Id,
+    detail_from_middle: bool,
+    search: Option<String>,
+    search_idx: usize,
+    status: String,
+}
+impl App {
+    fn new(root: PathBuf, graph: Graph, elapsed: Duration) -> Self {
+        Self {
+            root,
+            graph,
+            elapsed,
+            view: View::Structure,
+            mode: Mode::Overview,
+            left: 0,
+            middle: 0,
+            focus: 0,
+            scroll: 0,
+            scope: 0,
+            detail_from_middle: false,
+            search: None,
+            search_idx: 0,
+            status: String::new(),
+        }
+    }
+    fn left_nodes(&self) -> Vec<Id> {
+        if self.view == View::Structure {
+            self.graph.child_modules(self.scope)
+        } else {
+            self.graph.of_kind(Kind::Entrypoint)
+        }
+    }
+    fn left_id(&self) -> Option<Id> {
+        self.left_nodes().get(self.left).copied()
+    }
+    fn middle_nodes(&self) -> Vec<Id> {
+        let Some(id) = self.left_id() else {
+            return Vec::new();
+        };
+        let Some(module) = self.graph.module_for(id) else {
+            return Vec::new();
+        };
+        match self.mode {
+            Mode::DependsOn => self.graph.outgoing(module, Relation::Imports),
+            Mode::UsedBy => self.graph.incoming(module, Relation::Imports),
+            Mode::Overview => {
+                let mut nodes = if self.view == View::Entrypoints {
+                    self.graph.outgoing(id, Relation::Exposes)
+                } else {
+                    self.graph
+                        .outgoing(module, Relation::Contains)
+                        .into_iter()
+                        .filter(|&i| {
+                            matches!(self.graph.nodes[i].kind, Kind::Symbol | Kind::Module)
+                        })
+                        .collect()
+                };
+                if self.view == View::Entrypoints {
+                    nodes.push(module);
+                    nodes.extend(self.graph.reachable(module));
+                } else {
+                    nodes.extend(self.graph.outgoing(module, Relation::Imports));
+                }
+                nodes
+            }
+        }
+    }
+    fn selected(&self) -> Option<Id> {
+        if self.focus == 0 || (self.focus == 2 && !self.detail_from_middle) {
+            self.left_id()
+        } else {
+            self.middle_nodes()
+                .get(self.middle)
+                .copied()
+                .or(self.left_id())
+        }
+    }
+    fn reset_detail(&mut self) {
+        self.middle = 0;
+        self.scroll = 0;
+        self.mode = Mode::Overview;
+    }
+    fn switch(&mut self, view: View) {
+        self.view = view;
+        self.scope = 0;
+        self.left = 0;
+        self.focus = 0;
+        self.detail_from_middle = false;
+        self.reset_detail();
+    }
+    fn shift(index: &mut usize, len: usize, delta: i32) {
+        if len == 0 {
+            *index = 0;
+        } else {
+            *index = ((*index as i64) + (delta as i64)).clamp(0, (len - 1) as i64) as usize;
+        }
+    }
+    fn jump(&mut self, id: Id) {
+        let kind = self.graph.nodes[id].kind;
+        if kind == Kind::Entrypoint {
+            self.switch(View::Entrypoints);
+            if let Some(i) = self.left_nodes().iter().position(|&n| n == id) {
+                self.left = i;
+            }
+        } else if let Some(module) = self.graph.module_for(id) {
+            self.switch(View::Structure);
+            self.scope = self.graph.module_parent(module);
+            if let Some(i) = self.left_nodes().iter().position(|&n| n == module) {
+                self.left = i;
+            }
+            if kind == Kind::Symbol {
+                self.focus = 1;
+                if let Some(i) = self.middle_nodes().iter().position(|&n| n == id) {
+                    self.middle = i;
+                }
+            }
+        }
+    }
+    fn dive(&mut self) -> bool {
+        if self.view != View::Structure || self.focus != 0 {
+            return false;
+        }
+        let Some(id) = self.left_id() else {
+            return false;
+        };
+        if self.graph.child_modules(id).is_empty() {
+            return false;
+        }
+        self.scope = id;
+        self.left = 0;
+        self.reset_detail();
+        true
+    }
+    fn refresh(&mut self) {
+        let current = self.selected().map(|i| {
+            let n = &self.graph.nodes[i];
+            (
+                n.kind,
+                n.name.clone(),
+                n.location.as_ref().map(|l| (l.path.clone(), l.line)),
+            )
+        });
+        let start = Instant::now();
+        match analyzer::index(&self.root) {
+            Ok(g) => {
+                self.graph = g;
+                self.elapsed = start.elapsed();
+                self.scope = 0;
+                self.left = 0;
+                self.reset_detail();
+                self.focus = 0;
+                if let Some((kind, name, loc)) = current
+                    && let Some(n) = self.graph.nodes.iter().find(|n| {
+                        n.kind == kind
+                            && n.name == name
+                            && n.location.as_ref().map(|l| (l.path.clone(), l.line)) == loc
+                    })
+                {
+                    self.jump(n.id);
+                }
+                self.status = "Re-indexed from source (manual refresh)".into();
+            }
+            Err(e) => self.status = format!("Refresh failed: {e}"),
+        }
+    }
+    fn key(&mut self, key: KeyEvent) -> Action {
+        if key.kind != KeyEventKind::Press {
+            return Action::None;
+        }
+        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            return Action::Quit;
+        }
+        if let Some(query) = self.search.as_mut() {
+            match key.code {
+                KeyCode::Esc => {
+                    self.search = None;
+                }
+                KeyCode::Enter => {
+                    let hits = self.graph.search(query);
+                    if let Some(&id) = hits.get(self.search_idx) {
+                        self.jump(id);
+                    }
+                    self.search = None;
+                }
+                KeyCode::Down => {
+                    Self::shift(&mut self.search_idx, self.graph.search(query).len(), 1)
+                }
+                KeyCode::Up => {
+                    Self::shift(&mut self.search_idx, self.graph.search(query).len(), -1)
+                }
+                KeyCode::Backspace => {
+                    query.pop();
+                    self.search_idx = 0;
+                }
+                KeyCode::Char(c) => {
+                    query.push(c);
+                    self.search_idx = 0;
+                }
+                _ => {}
+            }
+            return Action::None;
+        }
+        match key.code {
+            KeyCode::Char('q') | KeyCode::Esc => return Action::Quit,
+            KeyCode::Char('1') => self.switch(View::Structure),
+            KeyCode::Char('2') => self.switch(View::Entrypoints),
+            KeyCode::Tab => self.switch(if self.view == View::Structure {
+                View::Entrypoints
+            } else {
+                View::Structure
+            }),
+            KeyCode::Char('/') => {
+                self.search = Some(String::new());
+                self.search_idx = 0;
+            }
+            KeyCode::Char('j') | KeyCode::Down => match self.focus {
+                0 => {
+                    let len = self.left_nodes().len();
+                    Self::shift(&mut self.left, len, 1);
+                    self.reset_detail();
+                }
+                1 => {
+                    let len = self.middle_nodes().len();
+                    Self::shift(&mut self.middle, len, 1);
+                    self.scroll = 0;
+                }
+                _ => self.scroll = self.scroll.saturating_add(1),
+            },
+            KeyCode::Char('k') | KeyCode::Up => match self.focus {
+                0 => {
+                    let len = self.left_nodes().len();
+                    Self::shift(&mut self.left, len, -1);
+                    self.reset_detail();
+                }
+                1 => {
+                    let len = self.middle_nodes().len();
+                    Self::shift(&mut self.middle, len, -1);
+                    self.scroll = 0;
+                }
+                _ => self.scroll = self.scroll.saturating_sub(1),
+            },
+            KeyCode::Char('h') | KeyCode::Left => {
+                if self.focus == 0 && self.scope != 0 {
+                    self.jump(self.scope);
+                } else {
+                    self.focus = if self.focus == 2 && !self.detail_from_middle {
+                        0
+                    } else {
+                        self.focus.saturating_sub(1)
+                    };
+                    self.scroll = 0;
+                }
+            }
+            KeyCode::Char('l') | KeyCode::Right => {
+                if !self.dive() {
+                    if self.focus == 1 {
+                        self.detail_from_middle = true;
+                    }
+                    self.focus = (self.focus + 1).min(2);
+                    self.scroll = 0;
+                }
+            }
+            KeyCode::Char('d') | KeyCode::Char('u') => {
+                if let Some(id) = self.selected()
+                    && let Some(module) = self.graph.module_for(id)
+                {
+                    self.jump(module);
+                }
+                self.mode = if key.code == KeyCode::Char('d') {
+                    Mode::DependsOn
+                } else {
+                    Mode::UsedBy
+                };
+                self.middle = 0;
+                self.focus = 1;
+                self.scroll = 0;
+            }
+            KeyCode::Char('b') => {
+                self.mode = Mode::Overview;
+                self.middle = 0;
+                self.scroll = 0;
+            }
+            KeyCode::Enter => {
+                if self.dive() {
+                } else if self.focus == 1
+                    && self
+                        .selected()
+                        .is_some_and(|id| self.graph.nodes[id].kind == Kind::Module)
+                {
+                    self.jump(self.selected().unwrap());
+                } else {
+                    if self.focus != 2 {
+                        self.detail_from_middle = self.focus == 1;
+                    }
+                    self.focus = 2;
+                    self.scroll = 0;
+                }
+            }
+            KeyCode::Char('e') => {
+                if let Some(id) = self.selected() {
+                    return Action::Editor(id);
+                }
+            }
+            KeyCode::Char('r') => self.refresh(),
+            _ => {}
+        }
+        Action::None
+    }
+    fn preview(&self) -> Vec<Line<'static>> {
+        let Some(id) = self.selected() else {
+            return vec![Line::from("No matching source modules.")];
+        };
+        let node = &self.graph.nodes[id];
+        let mut lines = vec![
+            Line::styled(
+                node.name.clone(),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Line::from(format!("{:?} · {}", node.kind, node.detail)),
+            Line::from(""),
+        ];
+        if let Some(module) = self.graph.module_for(id) {
+            lines.push(Line::from(format!(
+                "Module imports: {} · imported by: {}",
+                self.graph.outgoing(module, Relation::Imports).len(),
+                self.graph.incoming(module, Relation::Imports).len()
+            )));
+        }
+        if let Some(loc) = &node.location {
+            lines.push(Line::from(format!(
+                "{}:{}–{}",
+                loc.path, loc.line, loc.end_line
+            )));
+            lines.push(Line::from(""));
+            match fs::read_to_string(self.root.join(&loc.path)) {
+                Ok(src) if self.graph.source_is_current(&loc.path, &src) => {
+                    for (i, line) in src
+                        .lines()
+                        .enumerate()
+                        .skip(loc.line.saturating_sub(1))
+                        .take((loc.end_line - loc.line + 1).clamp(1, 400))
+                    {
+                        lines.push(Line::from(format!(
+                            "{:>4}  {}",
+                            i + 1,
+                            line.replace('\t', "    ")
+                        )))
+                    }
+                }
+                Ok(_) => lines.push(Line::from(
+                    "Source changed since indexing. Press r to refresh.",
+                )),
+                Err(e) => lines.push(Line::from(format!("Unable to preview: {e}"))),
+            }
+        }
+        lines
+    }
+    fn draw(&self, frame: &mut Frame) {
+        let bounds = frame.area();
+        let sections = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(3),
+                Constraint::Min(4),
+                Constraint::Length(3),
+            ])
+            .split(bounds);
+        let root = &self.graph.nodes[0].name;
+        let view = if self.view == View::Structure {
+            "Structure"
+        } else {
+            "Entrypoints"
+        };
+        frame.render_widget(
+            Paragraph::new(vec![
+                Line::styled(
+                    format!("cande  /  {root}  /  {view}"),
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Line::from(format!(
+                    "{} modules · {} symbols · {} entries · {} imports · {} warnings · {:.0?}",
+                    self.graph.of_kind(Kind::Module).len(),
+                    self.graph.of_kind(Kind::Symbol).len(),
+                    self.graph.of_kind(Kind::Entrypoint).len(),
+                    self.graph
+                        .edges
+                        .iter()
+                        .filter(|e| e.relation == Relation::Imports)
+                        .count(),
+                    self.graph.warnings.len(),
+                    self.elapsed
+                )),
+            ])
+            .block(Block::default().borders(Borders::BOTTOM)),
+            sections[0],
+        );
+        let panes = if self.focus == 2 {
+            Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([
+                    Constraint::Percentage(22),
+                    Constraint::Percentage(25),
+                    Constraint::Percentage(53),
+                ])
+                .split(sections[1])
+        } else {
+            Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([
+                    Constraint::Percentage(30),
+                    Constraint::Percentage(30),
+                    Constraint::Percentage(40),
+                ])
+                .split(sections[1])
+        };
+        let left_title = if self.view == View::Entrypoints {
+            "Entry candidates".to_owned()
+        } else if self.scope == 0 {
+            "Modules".to_owned()
+        } else {
+            format!("Modules / {}", self.graph.nodes[self.scope].name)
+        };
+        self.list(
+            frame,
+            panes[0],
+            &left_title,
+            self.left_nodes(),
+            self.left,
+            self.focus == 0,
+        );
+        let title = match self.mode {
+            Mode::Overview => {
+                if self.view == View::Entrypoints {
+                    "Entry & imported modules"
+                } else {
+                    "Symbols & direct imports"
+                }
+            }
+            Mode::DependsOn => "Depends on",
+            Mode::UsedBy => "Used by",
+        };
+        self.list(
+            frame,
+            panes[1],
+            title,
+            self.middle_nodes(),
+            self.middle,
+            self.focus == 1,
+        );
+        frame.render_widget(
+            Paragraph::new(self.preview())
+                .block(border("Source preview", self.focus == 2))
+                .wrap(Wrap { trim: false })
+                .scroll((self.scroll, 0)),
+            panes[2],
+        );
+        let footer = if self.status.is_empty() {
+            "h/j/k/l navigate · 1/2 views · / search · d/u dependencies · b back · e editor · r refresh · q quit"
+        } else {
+            &self.status
+        };
+        frame.render_widget(
+            Paragraph::new(footer)
+                .block(Block::default().borders(Borders::TOP))
+                .wrap(Wrap { trim: true }),
+            sections[2],
+        );
+        if let Some(query) = &self.search {
+            let width = (bounds.width * 4 / 5).max(1);
+            let height = (bounds.height * 3 / 4).max(1);
+            let area = Rect::new(
+                bounds.x + (bounds.width - width) / 2,
+                bounds.y + (bounds.height - height) / 2,
+                width,
+                height,
+            );
+            frame.render_widget(ratatui::widgets::Clear, area);
+            self.list(
+                frame,
+                area,
+                &format!("/ {query} · Enter jump · Esc close"),
+                self.graph.search(query),
+                self.search_idx,
+                true,
+            );
+        }
+    }
+    fn list(
+        &self,
+        frame: &mut Frame,
+        area: Rect,
+        title: &str,
+        ids: Vec<Id>,
+        selected: usize,
+        active: bool,
+    ) {
+        let items: Vec<_> = ids
+            .iter()
+            .map(|&i| {
+                let node = &self.graph.nodes[i];
+                let tag = match node.kind {
+                    Kind::Module => "mod",
+                    Kind::Symbol => "sym",
+                    Kind::Entrypoint => "api",
+                    _ => "file",
+                };
+                ListItem::new(Line::from(vec![
+                    Span::styled(format!("{tag} "), Style::default().fg(Color::DarkGray)),
+                    Span::raw(if self.search.is_some() && node.kind == Kind::Symbol {
+                        format!(
+                            "{} · {}",
+                            node.name,
+                            node.location
+                                .as_ref()
+                                .map(|l| l.path.as_str())
+                                .unwrap_or("")
+                        )
+                    } else {
+                        node.name.clone()
+                    }),
+                ]))
+            })
+            .collect();
+        let list = List::new(items)
+            .block(border(title, active))
+            .highlight_style(Style::default().fg(Color::Black).bg(if active {
+                Color::Cyan
+            } else {
+                Color::Gray
+            }))
+            .highlight_symbol("› ");
+        let mut state = ListState::default();
+        if !ids.is_empty() {
+            state.select(Some(selected.min(ids.len() - 1)));
+        }
+        frame.render_stateful_widget(list, area, &mut state);
+    }
+}
+fn border(title: &str, active: bool) -> Block<'_> {
+    Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(if active { Color::Cyan } else { Color::DarkGray }))
+}
+type Screen = Terminal<CrosstermBackend<Stdout>>;
+fn enter() -> io::Result<Screen> {
+    enable_raw_mode()?;
+    let mut out = io::stdout();
+    if let Err(e) = execute!(out, EnterAlternateScreen) {
+        let _ = disable_raw_mode();
+        return Err(e);
+    }
+    match Terminal::new(CrosstermBackend::new(out)) {
+        Ok(t) => Ok(t),
+        Err(e) => {
+            let _ = disable_raw_mode();
+            let _ = execute!(io::stdout(), LeaveAlternateScreen);
+            Err(e)
+        }
+    }
+}
+fn leave(t: &mut Screen) {
+    let _ = disable_raw_mode();
+    let _ = execute!(t.backend_mut(), LeaveAlternateScreen);
+    let _ = t.show_cursor();
+}
+fn open_editor(root: &Path, graph: &Graph, id: Id) -> Result<(), Box<dyn Error>> {
+    let Some(loc) = &graph.nodes[id].location else {
+        return Err("No source location".into());
+    };
+    let editor = std::env::var("EDITOR")
+        .or_else(|_| std::env::var("VISUAL"))
+        .unwrap_or("vi".into());
+    let mut parts = editor.split_whitespace();
+    let exe = parts.next().ok_or("Empty EDITOR")?;
+    let mut command = Command::new(exe);
+    command.args(parts);
+    let file = root.join(&loc.path);
+    if !graph.source_is_current(&loc.path, &fs::read_to_string(&file)?) {
+        return Err("Source changed since indexing; press r before opening an editor".into());
+    }
+    if Path::new(exe)
+        .file_name()
+        .is_some_and(|s| s == "code" || s == "codium")
+    {
+        command
+            .arg("--goto")
+            .arg(format!("{}:{}", file.display(), loc.line));
+    } else {
+        command.arg(format!("+{}", loc.line)).arg(file);
+    }
+    let status = command.status()?;
+    if !status.success() {
+        return Err(format!("Editor exited with {status}").into());
+    }
+    Ok(())
+}
+pub fn run(root: PathBuf, graph: Graph, elapsed: Duration) -> Result<(), Box<dyn Error>> {
+    let mut app = App::new(root, graph, elapsed);
+    let mut term = enter()?;
+    let result = (|| -> Result<(), Box<dyn Error>> {
+        loop {
+            term.draw(|f| app.draw(f))?;
+            if let Event::Key(k) = event::read()? {
+                match app.key(k) {
+                    Action::Quit => return Ok(()),
+                    Action::Editor(id) => {
+                        leave(&mut term);
+                        if let Err(e) = open_editor(&app.root, &app.graph, id) {
+                            app.status = e.to_string();
+                        }
+                        term = enter()?;
+                    }
+                    Action::None => {}
+                }
+            }
+        }
+    })();
+    leave(&mut term);
+    result
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn navigation_search_and_render() {
+        let mut g = Graph::new("demo".into());
+        let m = g.add(Kind::Module, "alpha".into(), String::new(), None);
+        let s = g.add(Kind::Symbol, "hello".into(), String::new(), None);
+        g.link(0, m, Relation::Contains);
+        g.link(m, s, Relation::Contains);
+        let mut a = App::new(PathBuf::from("."), g, Duration::ZERO);
+        a.key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE));
+        assert_eq!(a.selected(), Some(s));
+        a.key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+        a.key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE));
+        a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(a.selected(), Some(s));
+        let mut t = Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+        t.draw(|f| a.draw(f)).unwrap();
+    }
+}
