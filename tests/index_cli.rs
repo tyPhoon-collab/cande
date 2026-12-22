@@ -263,3 +263,137 @@ if __name__ == "__main__":
             .contains("ignored")
     }));
 }
+
+#[test]
+fn manifest_launch_discovery() {
+    let root = Fixture(
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("launch-{}", std::process::id())),
+    );
+    fs::create_dir(&root.0).unwrap();
+    write(
+        &root.0,
+        "desktop/package.json",
+        r#"{
+ "name":"desktop",
+ "main":"dist/src/app/main.js",
+ "scripts":{"start":"electron ."}
+}"#,
+    );
+    write(
+        &root.0,
+        "desktop/tsconfig.json",
+        r#"{
+ // explicit compiler layout
+ "compilerOptions":{
+   "rootDir":".",
+   "outDir":"dist",
+ },
+ "include":["src/**/*.ts"],
+}"#,
+    );
+    write(
+        &root.0,
+        "desktop/src/app/main.ts",
+        "import { boot } from './boot'; boot();",
+    );
+    write(
+        &root.0,
+        "desktop/src/app/boot.ts",
+        "export function boot(){}",
+    );
+    write(
+        &root.0,
+        "node/package.json",
+        r#"{"name":"tools","bin":{"hello":"./cli.js"},"scripts":{"start":"node ./index.js","dev":"node ./cli.js && touch ../outside"}} "#,
+    );
+    write(&root.0, "node/cli.js", "console.log('hello');");
+    write(&root.0, "node/index.js", "console.log('start');");
+    write(
+        &root.0,
+        "python/pyproject.toml",
+        "[project]\nname='pytool'\n[project.scripts]\nhello='pkg.cli:main'\nmissing='pkg.cli:absent'\n",
+    );
+    write(&root.0, "python/src/pkg/cli.py", "def main():\n    pass\n");
+    write(
+        &root.0,
+        "rust/Cargo.toml",
+        "[package]\nname='rtool'\nversion='0.1.0'\n[[bin]]\nname='extra'\npath='custom/entry.rs'\n[[bin]]\nname='conventional'\npath='src/main.rs'\n",
+    );
+    write(&root.0, "rust/custom/entry.rs", "fn main() {}");
+    write(&root.0, "rust/src/main.rs", "fn main() {}");
+    write(
+        &root.0,
+        "bad/package.json",
+        r#"{"name":"bad","main":"../../external.js"}"#,
+    );
+    write(
+        &root.0,
+        "noemit/package.json",
+        r#"{"name":"noemit","main":"dist/x.js"}"#,
+    );
+    write(
+        &root.0,
+        "noemit/tsconfig.json",
+        r#"{"compilerOptions":{"rootDir":"src","outDir":"dist","noEmit":true}}"#,
+    );
+    write(&root.0, "noemit/src/x.ts", "export function boot(){}");
+    let g = read_graph(&root.0);
+    assert_eq!(g, read_graph(&root.0));
+    let nodes = g["nodes"].as_array().unwrap();
+    let edges = g["edges"].as_array().unwrap();
+    let entry = |name: &str| {
+        nodes
+            .iter()
+            .find(|n| n["kind"] == "Entrypoint" && n["name"] == name)
+            .unwrap_or_else(|| panic!("missing {name}"))
+    };
+    for (name, path) in [
+        ("desktop · Electron start", "desktop/src/app/main.ts"),
+        ("tools · bin hello", "node/cli.js"),
+        ("tools · start", "node/index.js"),
+        ("pytool · hello", "python/src/pkg/cli.py"),
+        ("rtool · bin extra", "rust/custom/entry.rs"),
+        ("rtool · bin conventional", "rust/src/main.rs"),
+    ] {
+        let n = entry(name);
+        assert_eq!(n["location"]["path"], path);
+        assert!(!n["evidence"].as_array().unwrap().is_empty());
+        assert!(
+            edges
+                .iter()
+                .any(|e| e["relation"] == "Exposes" && e["from"] == n["id"])
+        );
+    }
+    assert_eq!(
+        nodes
+            .iter()
+            .filter(|n| n["kind"] == "Entrypoint" && n["location"]["path"] == "rust/src/main.rs")
+            .count(),
+        1
+    );
+    let e = entry("desktop · Electron start");
+    let evidence = e["evidence"].as_array().unwrap();
+    assert!(
+        evidence
+            .iter()
+            .any(|e| e["path"] == "desktop/package.json" && e["field"] == "main" && e["line"] == 3)
+    );
+    assert!(evidence.iter().any(|e| e["path"] == "desktop/tsconfig.json"
+        && e["field"] == "compilerOptions.outDir"
+        && e["line"] == 5));
+    for name in [
+        "bad · package main",
+        "noemit · package main",
+        "pytool · missing",
+    ] {
+        let n = entry(name);
+        assert!(n["detail"].as_str().unwrap().contains("Unresolved"));
+        assert!(
+            !edges
+                .iter()
+                .any(|e| e["relation"] == "Exposes" && e["from"] == n["id"])
+        );
+    }
+    assert!(!nodes.iter().any(|n| n["name"] == "tools · dev"));
+    assert!(!root.0.join("outside").exists());
+}

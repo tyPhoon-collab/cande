@@ -1,3 +1,4 @@
+mod manifest;
 mod python;
 
 use crate::model::{Graph, Id, Kind, Location, Relation, source_revision};
@@ -644,6 +645,7 @@ pub fn index(root: &Path) -> Result<Graph, Box<dyn Error>> {
             )
         });
     let mut paths = Vec::new();
+    let mut manifests = Vec::new();
     for entry in builder.build() {
         match entry {
             Ok(e)
@@ -651,6 +653,12 @@ pub fn index(root: &Path) -> Result<Graph, Box<dyn Error>> {
                     && Language::from_path(e.path()).is_some() =>
             {
                 paths.push(e.into_path())
+            }
+            Ok(e)
+                if e.file_type().is_some_and(|f| f.is_file())
+                    && manifest::is_manifest(e.path()) =>
+            {
+                manifests.push(e.into_path())
             }
             Err(e) => graph.warnings.push(e.to_string()),
             _ => {}
@@ -784,6 +792,7 @@ pub fn index(root: &Path) -> Result<Graph, Box<dyn Error>> {
             }
         }
     }
+    manifest::index(root, manifests, &modules, &mut graph, &mut entry_groups);
     Ok(graph)
 }
 #[cfg(test)]

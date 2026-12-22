@@ -20,6 +20,13 @@ pub struct Location {
     pub end_line: usize,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Evidence {
+    pub path: String,
+    pub line: Option<usize>,
+    pub field: String,
+    pub value: String,
+}
 #[derive(Clone, Debug, Serialize)]
 pub struct Node {
     pub id: Id,
@@ -27,6 +34,8 @@ pub struct Node {
     pub name: String,
     pub detail: String,
     pub location: Option<Location>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub evidence: Vec<Evidence>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub enum Relation {
@@ -85,6 +94,7 @@ impl Graph {
             name,
             detail,
             location,
+            evidence: Vec::new(),
         });
         id
     }
@@ -134,7 +144,7 @@ impl Graph {
             .into_iter()
             .filter(|&i| matches!(self.nodes[i].kind, Kind::EntryGroup | Kind::Entrypoint))
             .collect();
-        ids.sort_by_key(|&i| (&self.nodes[i].name, i));
+        ids.sort_by_key(|&i| (self.nodes[i].evidence.is_empty(), &self.nodes[i].name, i));
         ids
     }
     pub fn entry_parent(&self, id: Id) -> Id {

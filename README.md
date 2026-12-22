@@ -34,3 +34,9 @@ LSP/SCIPによる意味解析、Git差分の増分インデックス、実リポ
 JavaScript/TypeScript は相対ESM importと静的な相対require/import()、宣言・単純なexportを解析します。Python は関数・クラス・モジュール代入、非アンダースコアのトップレベル公開候補、__main__ ガード／__main__.py、絶対・相対importのローカル候補（プロジェクトルート／src）を扱います。Pythonの__all__、実行時sys.path、動的import、JSのバンドラ別alias、CommonJSの複雑な再exportは解決しません。曖昧な解決は推測しません。
 
 確認用サンプル: `cargo run -- examples/polyglot --entries`（Python CLI / JS・JSX）。
+
+## 設定からの起動点
+
+Launch は構文上の入口のほか、共通の発見プロバイダーから構成ファイルに根拠のある入口を優先表示します。対応: package.json の main/bin と単純な node/tsx/ts-node/bun start/dev/serve、electron . の start、Cargo.toml の明示 [[bin]]、pyproject.toml の project.scripts/gui-scripts。設定から解決できない入口も未解決のまま表示します。
+
+TypeScript は同じディレクトリの tsconfig.json の明示 rootDir/outDir から出力パスに対応するソース候補を逆引きします。extends、複雑なビルド設定・bundler、include/exclude の完全な再現、実行時到達性や実際にビルドされた成果物の検証は未対応です。package main はライブラリの入口の場合もあります。ソース位置と構成ファイルのフィールド・行番号（特定できる場合）を記録し、変更検出時は再解析を促します。スクリプトを実行することはありません。

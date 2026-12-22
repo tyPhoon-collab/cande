@@ -113,8 +113,14 @@ impl App {
                         .collect()
                 };
                 if self.view == View::Entrypoints {
-                    nodes.push(module);
-                    nodes.extend(self.graph.reachable(module));
+                    if !nodes.contains(&module) {
+                        nodes.push(module);
+                    }
+                    for m in self.graph.reachable(module) {
+                        if !nodes.contains(&m) {
+                            nodes.push(m);
+                        }
+                    }
                 } else {
                     nodes.extend(self.graph.outgoing(module, Relation::Imports));
                 }
@@ -389,6 +395,22 @@ impl App {
             Line::from(format!("{:?} · {}", node.kind, node.detail)),
             Line::from(""),
         ];
+        if !node.evidence.is_empty() {
+            lines.push(Line::from("Configuration evidence:"));
+            for e in &node.evidence {
+                let position = e.line.map(|n| format!(":{}", n)).unwrap_or_default();
+                lines.push(Line::from(format!(
+                    "{}{} · {} = {}",
+                    e.path, position, e.field, e.value
+                )));
+                if !fs::read_to_string(self.root.join(&e.path))
+                    .is_ok_and(|src| self.graph.source_is_current(&e.path, &src))
+                {
+                    lines.push(Line::from("Configuration changed; press r to refresh."));
+                }
+            }
+            lines.push(Line::from(""));
+        }
         if let Some(module) = self.graph.module_for(id) {
             lines.push(Line::from(format!(
                 "Module imports: {} · imported by: {}",
@@ -659,6 +681,11 @@ fn leave(t: &mut Screen) {
     let _ = t.show_cursor();
 }
 fn open_editor(root: &Path, graph: &Graph, id: Id) -> Result<(), Box<dyn Error>> {
+    for e in &graph.nodes[id].evidence {
+        if !graph.source_is_current(&e.path, &fs::read_to_string(root.join(&e.path))?) {
+            return Err("Configuration changed; press r before opening an editor".into());
+        }
+    }
     let Some(loc) = &graph.nodes[id].location else {
         return Err("No source location".into());
     };
