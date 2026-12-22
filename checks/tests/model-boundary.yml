@@ -1,0 +1,12 @@
+id: model-boundary
+valid:
+  - 'use std::collections::{BTreeMap, VecDeque};'
+  - 'use serde::Serialize;'
+  - 'fn label() { let _ = "std::fs::write"; }'
+invalid:
+  - 'use std::fs;'
+  - 'use std::{collections::BTreeMap, fs};'
+  - 'fn f() { std::fs::read("x"); }'
+  - 'use crate::{analyzer, model};'
+  - 'use super::tui;'
+  - 'use ratatui::Frame;'

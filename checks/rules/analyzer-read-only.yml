@@ -1,0 +1,11 @@
+id: analyzer-read-only
+language: Rust
+severity: error
+message: "Source analyzers must read, not mutate, the inspected project."
+files:
+  - src/analyzer.rs
+  - src/analyzer/**/*.rs
+rule:
+  all:
+    - kind: scoped_identifier
+    - regex: '^(?:(?:::)?std\s*::\s*)?fs\s*::\s*(?:write|remove_file|remove_dir|remove_dir_all|create_dir|create_dir_all|rename|copy|set_permissions|hard_link|soft_link|File\s*::\s*create(?:_new)?)$|^File\s*::\s*create(?:_new)?$'

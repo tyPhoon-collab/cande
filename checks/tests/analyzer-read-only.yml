@@ -1,0 +1,10 @@
+id: analyzer-read-only
+valid:
+  - 'fn f() { fs::read_to_string("x"); }'
+  - 'fn example() { let _ = "fs::write"; }'
+  - 'fn f() { File::open("x"); }'
+invalid:
+  - 'fn f() { fs::write("x", "value"); }'
+  - 'fn f() { std::fs::remove_file("x"); }'
+  - 'fn f() { std::fs::File::create("x"); }'
+  - 'fn f() { File::create_new("x"); }'

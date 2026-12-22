@@ -1,0 +1,24 @@
+id: process-boundary
+language: Rust
+severity: error
+message: "Process access belongs in the Git adapter (changes.rs) or explicit editor adapter (tui.rs), not general analysis/model code."
+files:
+  - src/**/*.rs
+ignores:
+  - src/changes.rs
+  - src/tui.rs
+rule:
+  any:
+    - all:
+        - any:
+            - kind: scoped_identifier
+            - kind: scoped_type_identifier
+            - kind: scoped_use_list
+        - regex: '^(?:::)?(?:std|tokio)\s*::\s*process\b|^Command\s*::\s*new$'
+    - all:
+        - kind: identifier
+        - regex: '^process$'
+        - inside:
+            kind: use_declaration
+            regex: '^use\s+(?:::)?(?:std|tokio)\s*::'
+            stopBy: end

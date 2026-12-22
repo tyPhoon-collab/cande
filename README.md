@@ -60,3 +60,33 @@ Tree-sitterのハイライトクエリでRust、TypeScript/TSX、JavaScript/JSX�
 `4` / `--changes` で HEAD と現在の作業ツリー（ステージ済み・未ステージ・未追跡）の差分から、現行のインターフェース根拠と変更行が重なる候補を表示します。Gitは読み取りのみ。選択時は最初に重なる範囲とその文脈を表示し、`3` で全IFを確認できます。`r` でスナップショットを更新します。
 
 現行側への行の重なりであり、契約変更や呼び出し影響を証明するものではありません。削除されたIF、削除のみの行、未解析ファイル、間接的依存による影響は検出できません。解析後にソースが変わった場合は除外し、件数を表示します。次の段階は旧版・新版の構造比較（追加・削除・シグネチャ変更）です。
+
+## 品質ゲート（開発者向け）
+
+`mise.toml` で Rust / hk / ast-grep / Betterleaks / cargo-deny / Taplo のバージョンを固定します。必要なツールがまだない環境では事前に `mise install` で準備してください。
+
+```sh
+mise x -- hk check --all  # 静的品質ゲート（18ステップ）
+mise x -- hk fix --all    # 安全な整形だけ修正し、残りは検出
+mise x -- hk run test --all  # Cargo test（静的チェックと分離）
+mise x -- hk run dependency-audit --all  # RustSec advisory DBを取得して脆弱性を検査
+mise x -- hk install --mise  # このリポジトリにフックを登録（自動実行は pre-commit）
+```
+
+静的チェックと pre-commit は同じチェック定義を共有します。Rustとアーキテクチャのチェックはプロジェクト全体を対象とし、ファイル単位のBuiltinは `hk check --all` では全対象、pre-commitではステージされた対象を検査します。Rustfmt、Taplo、末尾改行、空白、混在改行だけを自動修正します（Markdownの意図的なハード改行は維持）。Clippy・アーキテクチャ・秘密情報・依存関係等の検出は自動修正しません。pre-commit はステージ済み内容と作業ツリーが一致するよう、未ステージの追跡ファイルや未追跡の非ignoreファイルがある場合は整形より先に失敗します。stashや自動ステージはせず、整形が実際に発生した場合はコミットを止め、差分を確認してステージし直すようにします。このチェックには POSIX `sh` が必要です。CIやAIも `hk check --all`、`hk run test --all`、`hk run dependency-audit --all` を共通入口として使用します。
+
+### 標準ルールと依存関係・シークレット
+
+- hk Builtin: 競合マーカー、ファイル名の大文字小文字衝突、巨大ファイル、壊れたシンボリックリンク、実行権限とshebang、秘密鍵、BOM、末尾改行、末尾空白、混在改行。
+- Betterleaks: 対象ファイルのみローカルで解析し、検出した値は完全マスク。外部サービスへの実トークン検証をしません。インラインallowコメントも無条件の免除にしません。v1.10.1の `dir` に合わせています。
+- Taplo: TOML形式をチェック。
+- cargo-deny: 許可された依存元、ワイルドカード禁止、依存ライセンスの暫定許可リスト。重複バージョンは警告。Advisoryチェックはネットワーク取得が必要なので独立させています。Cande自体はライセンス未選定のため `publish = false` とし、公開前に見直します。
+- hk 2.15.0に `check_portable_filenames` Builtinは含まれません。現時点ではcase-conflictを使用します。
+
+### アーキテクチャルール
+
+- `model-boundary`: model からファイル・IO・ネットワーク・プロセス、解析/表示アダプタやTUIへの依存を禁止。
+- `process-boundary`: 本番ソースのプロセスAPI利用を既存のGit処理（changes.rs）と明示的な外部エディタ起動（tui.rs）に限定。
+- `analyzer-read-only`: analyzer 内の代表的なファイル作成・変更・削除APIを禁止。
+
+ルールは構文ベースのガードレールで、任意の別名・マクロ・間接呼び出しまで含めた権限境界やサンドボックスではありません。正例・負例は `checks/tests` に維持します。変更時は `ast-grep test --config sgconfig.yml --skip-snapshot-tests` を実行してください。

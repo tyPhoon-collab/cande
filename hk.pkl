@@ -1,0 +1,112 @@
+amends "hk:/Config.pkl"
+import "hk:/Builtins.pkl"
+
+recheck_after_fix = true
+
+// Rust and architecture checks run for the entire project, even when only a
+// configuration changes. File-level checks use hk's selected paths.
+steps {
+  // Pre-commit only: validate a clean index before any formatter can write.
+  ["index"] {
+    check = new Command {
+      argv = List("sh", "-c", #"git diff --quiet -- || { echo 'Stage or otherwise resolve unstaged changes before committing.' >&2; exit 1; }; untracked=$(git ls-files --others --exclude-standard) || exit $?; test -z "$untracked" || { echo 'Stage or otherwise resolve untracked files before committing.' >&2; exit 1; }"#)
+    }
+    exclusive = true
+  }
+  ["rustfmt"] = (Builtins.cargo_fmt) {
+    glob = "**/*"
+    check = "cargo fmt --all -- --check"
+    fix = "cargo fmt --all"
+  }
+  ["clippy"] = (Builtins.cargo_clippy) {
+    glob = "**/*"
+    check = "cargo clippy --locked --all-targets -- -D warnings"
+    fix = null
+  }
+  ["merge-conflict"] = Builtins.check_merge_conflict
+  ["case-conflict"] = Builtins.check_case_conflict
+  ["large-files"] = Builtins.check_added_large_files
+  ["symlinks"] = Builtins.check_symlinks
+  ["executable-shebang"] = Builtins.check_executables_have_shebangs
+  ["shebang-executable"] = Builtins.check_shebang_scripts_are_executable
+  ["private-key"] = Builtins.detect_private_key
+  ["byte-order-marker"] = (Builtins.byte_order_marker) {
+    check = "hk util check-byte-order-marker {{files}}"
+    check_diff = null
+    fix = null
+  }
+  ["newlines"] = Builtins.newlines
+  ["trailing-whitespace"] = (Builtins.trailing_whitespace) {
+    // Markdown uses two trailing spaces for hard line breaks.
+    exclude = List("**/*.md", "**/*.markdown")
+  }
+  ["mixed-line-ending"] = Builtins.mixed_line_ending
+  ["betterleaks"] = (Builtins.betterleaks) {
+    // v1.10.1 uses "dir", not the v2 "fs" command. No live validation,
+    // no unredacted findings, no scanning ignored caches or other projects.
+    check = "betterleaks dir --redact=100 --validation=false --ignore-gitleaks-allow --log-level=warn --no-banner --no-color -- {{files}}"
+  }
+  ["taplo"] = Builtins.taplo_format
+  ["cargo-deny"] = (Builtins.cargo_deny) {
+    check = "cargo-deny --locked --workspace check bans sources licenses"
+  }
+  ["architecture"] {
+    check = "ast-grep scan --config sgconfig.yml src"
+  }
+  ["architecture-rules"] {
+    check = "ast-grep test --config sgconfig.yml --skip-snapshot-tests"
+  }
+}
+
+hooks {
+  ["check"] {
+    fix = false
+    stash = "none"
+    stage = false
+    steps {
+      ["index"] = (module.steps["index"]) { condition = "false"; exclusive = false }
+    }
+  }
+  ["fix"] {
+    fix = true
+    stash = "none"
+    stage = false
+    steps {
+      ["index"] = (module.steps["index"]) { condition = "false"; exclusive = false }
+    }
+  }
+  ["pre-commit"] {
+    fix = true
+    stash = "none"
+    stage = false
+    fail_on_fix = true
+    // A whole-workspace fixer can touch paths outside its selected file list.
+    // Verify that no unstaged/untracked changes remain before proceeding.
+    steps {
+      ["post-fix-index"] = (module.steps["index"]) {
+        exclusive = true
+      }
+    }
+  }
+  // Advisory data is network-fetched; keep it explicit and run it in CI.
+  ["dependency-audit"] {
+    fix = false
+    stash = "none"
+    stage = false
+    steps {
+      ["cargo-advisories"] = (Builtins.cargo_deny) {
+        check = "cargo-deny --locked --workspace check advisories"
+      }
+    }
+  }
+  ["test"] {
+    fix = false
+    stash = "none"
+    stage = false
+    steps {
+      ["cargo-test"] {
+        check = "cargo test --locked"
+      }
+    }
+  }
+}

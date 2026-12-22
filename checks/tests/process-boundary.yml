@@ -1,0 +1,9 @@
+id: process-boundary
+valid:
+  - 'use std::collections::BTreeMap;'
+  - 'fn example() { let _ = "Command::new"; }'
+invalid:
+  - 'use std::process::Command;'
+  - 'use std::{fs, process::Command};'
+  - 'fn f() { std::process::Command::new("git"); }'
+  - 'fn f() { Command::new("git"); }'

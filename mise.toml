@@ -1,0 +1,7 @@
+[tools]
+hk = "2.15.0"
+ast-grep = "0.51.3"
+rust = "1.92.0"
+betterleaks = "1.10.1"
+cargo-deny = "0.22.0"
+taplo = "0.10.0"

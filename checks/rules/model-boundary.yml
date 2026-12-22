@@ -1,0 +1,32 @@
+id: model-boundary
+language: Rust
+severity: error
+message: "The model is pure data/query logic; move IO, process, UI or adapter dependencies outside the model."
+files:
+  - src/model.rs
+  - src/model/**/*.rs
+rule:
+  any:
+    - all:
+        - any:
+            - kind: scoped_identifier
+            - kind: scoped_type_identifier
+            - kind: scoped_use_list
+        - regex: '^(?:::)?(?:std|tokio)\s*::\s*(?:fs|io|net|process)\b|^(?:crate|super)\s*::\s*(?:tui|analyzer|highlight|changes)\b|^(?:::)?(?:ratatui|crossterm)\s*::'
+    - all:
+        - kind: identifier
+        - regex: '^(?:fs|io|net|process)$'
+        - inside:
+            kind: use_declaration
+            regex: '^use\s+(?:::)?(?:std|tokio)\s*::'
+            stopBy: end
+    - all:
+        - kind: identifier
+        - regex: '^(?:tui|analyzer|highlight|changes)$'
+        - inside:
+            kind: use_declaration
+            regex: '^use\s+(?:crate|super)\s*::'
+            stopBy: end
+    - all:
+        - kind: use_declaration
+        - regex: '^use\s+(?:::)?(?:ratatui|crossterm)\b'
