@@ -12,6 +12,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut entries = false;
     let mut interfaces = false;
     let mut changes = false;
+    let mut local_graph = false;
     for arg in env::args_os().skip(1) {
         if arg == "--json" {
             json = true;
@@ -21,9 +22,11 @@ fn main() -> Result<(), Box<dyn Error>> {
             interfaces = true;
         } else if arg == "--changes" {
             changes = true;
+        } else if arg == "--graph" {
+            local_graph = true;
         } else if arg == "--help" || arg == "-h" {
             println!(
-                "Usage: cande [PATH] [--json | --entries | --interfaces | --changes]\nBrowse Rust / TypeScript / JavaScript / Python structure without modifying source files."
+                "Usage: cande [PATH] [--json | --entries | --interfaces | --changes | --graph]\nBrowse Rust / TypeScript / JavaScript / Python structure without modifying source files."
             );
             return Ok(());
         } else if arg.to_string_lossy().starts_with('-') {
@@ -32,13 +35,13 @@ fn main() -> Result<(), Box<dyn Error>> {
             return Err("Expected at most one project path".into());
         }
     }
-    if [json, entries, interfaces, changes]
+    if [json, entries, interfaces, changes, local_graph]
         .into_iter()
         .filter(|x| *x)
         .count()
         > 1
     {
-        return Err("Choose one of --json, --entries, --interfaces, --changes".into());
+        return Err("Choose one of --json, --entries, --interfaces, --changes, --graph".into());
     }
     let root = root.unwrap_or(env::current_dir()?).canonicalize()?;
     let start = Instant::now();
@@ -48,6 +51,14 @@ fn main() -> Result<(), Box<dyn Error>> {
         eprintln!("Indexed in {:?}", start.elapsed());
         return Ok(());
     }
-    tui::run(root, graph, start.elapsed(), entries, interfaces, changes)?;
+    tui::run(
+        root,
+        graph,
+        start.elapsed(),
+        entries,
+        interfaces,
+        changes,
+        local_graph,
+    )?;
     Ok(())
 }

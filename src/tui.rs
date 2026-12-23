@@ -1,3 +1,6 @@
+mod graph_lens;
+use graph_lens::GraphLens;
+
 use crate::{
     analyzer,
     changes::ChangeLens,
@@ -64,6 +67,7 @@ struct App {
     status: String,
     preview_cache: RefCell<PreviewCache>,
     changes: Option<Result<ChangeLens, String>>,
+    graph_lens: Option<GraphLens>,
 }
 impl App {
     fn new(root: PathBuf, graph: Graph, elapsed: Duration) -> Self {
@@ -84,6 +88,7 @@ impl App {
             status: String::new(),
             preview_cache: RefCell::new(PreviewCache::default()),
             changes: None,
+            graph_lens: None,
         }
     }
     fn left_nodes(&self) -> Vec<Id> {
@@ -324,6 +329,38 @@ impl App {
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
             return Action::Quit;
         }
+        if let Some(lens) = self.graph_lens.as_mut() {
+            match key.code {
+                KeyCode::Char('q') => return Action::Quit,
+                KeyCode::Char('g') | KeyCode::Esc => self.graph_lens = None,
+                KeyCode::Char('r') => {
+                    self.graph_lens = None;
+                    self.refresh();
+                }
+                KeyCode::Char('h') | KeyCode::Left => lens.move_horizontal(-1),
+                KeyCode::Char('l') | KeyCode::Right => lens.move_horizontal(1),
+                KeyCode::Char('j') | KeyCode::Down => lens.move_vertical(&self.graph, 1),
+                KeyCode::Char('k') | KeyCode::Up => lens.move_vertical(&self.graph, -1),
+                KeyCode::Enter => lens.enter(&self.graph),
+                KeyCode::Backspace => lens.back(),
+                KeyCode::Char('e') => {
+                    if let Some(id) = lens.selected_module(&self.graph) {
+                        return Action::Editor(id);
+                    }
+                }
+                KeyCode::PageDown => {
+                    self.scroll = self.scroll.saturating_add(5);
+                    return Action::None;
+                }
+                KeyCode::PageUp => {
+                    self.scroll = self.scroll.saturating_sub(5);
+                    return Action::None;
+                }
+                _ => {}
+            }
+            self.scroll = 0;
+            return Action::None;
+        }
         if let Some(query) = self.search.as_mut() {
             match key.code {
                 KeyCode::Esc => {
@@ -417,6 +454,14 @@ impl App {
                     self.scroll = 0;
                 }
             }
+            KeyCode::Char('g') => {
+                if let Some(module) = self.selected().and_then(|id| self.graph.module_for(id)) {
+                    self.graph_lens = Some(GraphLens::new(module));
+                    self.scroll = 0;
+                } else {
+                    self.status = "Select a source module first".into();
+                }
+            }
             KeyCode::Char('d') | KeyCode::Char('u') => {
                 let Some(module) = self.selected().and_then(|id| self.graph.module_for(id)) else {
                     self.status = "Select a source entry or module first".into();
@@ -471,6 +516,9 @@ impl App {
         Action::None
     }
     fn preview_target(&self) -> Option<Id> {
+        if let Some(lens) = &self.graph_lens {
+            return lens.selected_module(&self.graph);
+        }
         let id = self.selected()?;
         if self.view == View::Changes && self.graph.nodes[id].kind == Kind::Interface {
             return self
@@ -487,6 +535,12 @@ impl App {
     }
     fn preview(&self) -> Vec<Line<'static>> {
         let Some(id) = self.preview_target() else {
+            if let Some(lens) = &self.graph_lens {
+                return vec![Line::raw(
+                    lens.group_detail(&self.graph)
+                        .unwrap_or_else(|| "No dependency in this direction".into()),
+                )];
+            }
             if self.view == View::Changes {
                 return vec![
                     Line::from(self.change_summary()),
@@ -509,7 +563,7 @@ impl App {
             Line::from(format!("{:?} · {}", node.kind, node.detail)),
             Line::from(""),
         ];
-        if self.view == View::Changes {
+        if self.view == View::Changes && self.graph_lens.is_none() {
             if let Some(entry) = self.left_id() {
                 lines.push(Line::from(format!(
                     "Interface: {}",
@@ -544,7 +598,7 @@ impl App {
             )));
         }
         if let Some(loc) = &node.location {
-            let ranges = if self.view == View::Changes {
+            let ranges = if self.view == View::Changes && self.graph_lens.is_none() {
                 self.changes
                     .as_ref()
                     .and_then(|r| r.as_ref().ok())
@@ -620,11 +674,15 @@ impl App {
             ])
             .split(bounds);
         let root = &self.graph.nodes[0].name;
-        let view = match self.view {
-            View::Structure => "Structure",
-            View::Entrypoints => "Entrypoints",
-            View::Interfaces => "Interfaces",
-            View::Changes => "Change lens",
+        let view = if self.graph_lens.is_some() {
+            "Local import graph"
+        } else {
+            match self.view {
+                View::Structure => "Structure",
+                View::Entrypoints => "Entrypoints",
+                View::Interfaces => "Interfaces",
+                View::Changes => "Change lens",
+            }
         };
         frame.render_widget(
             Paragraph::new(vec![
@@ -634,7 +692,7 @@ impl App {
                         .fg(Color::Cyan)
                         .add_modifier(Modifier::BOLD),
                 ),
-                if self.view == View::Changes { Line::from(self.change_summary()) } else { Line::from(format!(
+                if self.graph_lens.is_some() { Line::raw("Static imports only · grouped by source directory · one hop") } else if self.view == View::Changes { Line::from(self.change_summary()) } else { Line::from(format!(
                     "{} modules · {} symbols · {} entries · {} interfaces · {} imports · {} warnings · {:.0?}",
                     self.graph.of_kind(Kind::Module).len(),
                     self.graph.of_kind(Kind::Symbol).len(),
@@ -652,6 +710,16 @@ impl App {
             .block(Block::default().borders(Borders::BOTTOM)),
             sections[0],
         );
+        if let Some(lens) = &self.graph_lens {
+            lens.draw(frame, sections[1], &self.graph, self.preview(), self.scroll);
+            frame.render_widget(
+                Paragraph::new("h/l column · j/k select · Enter expand/center · Backspace history · PgUp/PgDn source · e editor · r re-index & close · g/Esc close · q quit")
+                    .block(Block::default().borders(Borders::TOP))
+                    .wrap(Wrap { trim: true }),
+                sections[2],
+            );
+            return;
+        }
         let panes = if self.focus == 2 {
             Layout::default()
                 .direction(Direction::Horizontal)
@@ -736,7 +804,7 @@ impl App {
             panes[2],
         );
         let footer = if self.status.is_empty() {
-            "h/j/k/l navigate · 1/2/3/4 views · / search · d/u dependencies · b back · e editor · r refresh · q quit"
+            "h/j/k/l navigate · 1/2/3/4 views · g graph · / search · d/u dependencies · b back · e editor · r refresh · q quit"
         } else {
             &self.status
         };
@@ -903,9 +971,15 @@ pub fn run(
     entries: bool,
     interfaces: bool,
     changes: bool,
+    local_graph: bool,
 ) -> Result<(), Box<dyn Error>> {
     let mut app = App::new(root, graph, elapsed);
-    if changes {
+    if local_graph {
+        if let Some(id) = graph_lens::initial_anchor(&app.graph) {
+            app.jump(id);
+            app.graph_lens = Some(GraphLens::new(id));
+        }
+    } else if changes {
         app.switch(View::Changes);
     } else if interfaces {
         app.switch(View::Interfaces);
