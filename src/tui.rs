@@ -1,7 +1,9 @@
 mod graph_lens;
 mod interface_lens;
+mod product_map;
 use graph_lens::GraphLens;
 use interface_lens::InterfaceLens;
+use product_map::ProductMap;
 
 use crate::{
     analyzer,
@@ -71,9 +73,11 @@ struct App {
     changes: Option<Result<ChangeLens, String>>,
     graph_lens: Option<GraphLens>,
     interface_lens: Option<InterfaceLens>,
+    product_map: ProductMap,
 }
 impl App {
     fn new(root: PathBuf, graph: Graph, elapsed: Duration) -> Self {
+        let product_map = ProductMap::new(&graph, None);
         Self {
             root,
             graph,
@@ -93,11 +97,14 @@ impl App {
             changes: None,
             graph_lens: None,
             interface_lens: None,
+            product_map,
         }
     }
     fn left_nodes(&self) -> Vec<Id> {
         match self.view {
-            View::Structure => self.graph.child_modules(self.scope),
+            View::Structure => self
+                .product_map
+                .sorted(&self.graph, self.graph.child_modules(self.scope)),
             View::Entrypoints => self.graph.entry_children(self.scope),
             View::Interfaces => self.graph.interface_children(self.scope),
             View::Changes => self
@@ -179,10 +186,19 @@ impl App {
         self.scroll = 0;
         self.mode = Mode::Overview;
     }
+    fn load_changes(&mut self) {
+        if self.changes.is_none() {
+            self.changes = Some(ChangeLens::load(&self.root, &self.graph));
+            self.product_map = ProductMap::new(
+                &self.graph,
+                self.changes.as_ref().and_then(|r| r.as_ref().ok()),
+            );
+        }
+    }
     fn switch(&mut self, view: View) {
         self.view = view;
-        if view == View::Changes && self.changes.is_none() {
-            self.changes = Some(ChangeLens::load(&self.root, &self.graph));
+        if matches!(view, View::Structure | View::Changes) {
+            self.load_changes();
         }
         self.scope = 0;
         self.left = 0;
@@ -276,11 +292,15 @@ impl App {
         match analyzer::index(&self.root) {
             Ok(g) => {
                 self.graph = g;
-                self.changes = if self.view == View::Changes {
+                self.changes = if matches!(self.view, View::Changes | View::Structure) {
                     Some(ChangeLens::load(&self.root, &self.graph))
                 } else {
                     None
                 };
+                self.product_map = ProductMap::new(
+                    &self.graph,
+                    self.changes.as_ref().and_then(|r| r.as_ref().ok()),
+                );
                 self.preview_cache.borrow_mut().reset();
                 self.elapsed = start.elapsed();
                 self.scope = 0;
@@ -770,10 +790,7 @@ impl App {
     // The root structure selection is the product overview, not an arbitrary
     // first module's source. Enter/right still follows the ordinary hierarchy.
     fn at_product_overview(&self) -> bool {
-        self.view == View::Structure
-            && self.scope == 0
-            && self.focus == 0
-            && self.mode == Mode::Overview
+        self.view == View::Structure && self.focus == 0 && self.mode == Mode::Overview
     }
     fn product_overview(&self) -> Vec<Line<'static>> {
         let section = |title: &str| {
@@ -784,12 +801,36 @@ impl App {
                     .add_modifier(Modifier::BOLD),
             )
         };
-        let mut lines = vec![section("Explore the product")];
-        lines.push(Line::raw("1  Structure    What is it made of?"));
-        lines.push(Line::raw("2  Entrypoints  Where does it start?"));
-        lines.push(Line::raw("3  Interfaces   What crosses boundaries?"));
-        lines.push(Line::raw("4  Changes      What changed?"));
+        let mut lines = vec![section("Selected module")];
+        if let Some(id) = self.left_id() {
+            let metric = self.product_map.metric(id);
+            let total = self.product_map.metric(self.scope).lines;
+            let share = metric.lines as f64 / total.max(1) as f64 * 100.0;
+            lines.push(Line::raw(self.graph.nodes[id].name.clone()));
+            lines.push(Line::raw(format!(
+                "{} lines · {} files",
+                metric.lines, metric.files
+            )));
+            lines.push(Line::raw(format!("{share:.1}% of parent")));
+            lines.push(Line::raw(match metric.changed {
+                Some(n) => format!(
+                    "{n} edited ({:.1}%)",
+                    n as f64 / metric.lines.max(1) as f64 * 100.0
+                ),
+                None => "Edit ratio unavailable".into(),
+            }));
+        }
         lines.push(Line::raw(""));
+        lines.push(section("Current-side edit %"));
+        lines.push(product_map::legend());
+        if let Some(Ok(c)) = &self.changes
+            && c.unindexed + c.stale + c.without_current_lines > 0
+        {
+            lines.push(Line::raw(format!(
+                "{} unindexed · {} stale · {} no-current",
+                c.unindexed, c.stale, c.without_current_lines
+            )));
+        }
         let mut launch_count = 0;
         let mut pending: Vec<_> = self
             .graph
@@ -804,7 +845,8 @@ impl App {
                 pending.extend(self.graph.entry_children(id));
             }
         }
-        lines.push(section("Detected boundaries"));
+        lines.push(Line::raw(""));
+        lines.push(section("Product boundaries"));
         lines.push(Line::raw(format!("{launch_count} launch candidates")));
         for id in self.graph.interface_children(0) {
             lines.push(Line::raw(format!(
@@ -814,17 +856,7 @@ impl App {
             )));
         }
         lines.push(Line::raw(""));
-        if let Some(id) = self.left_id() {
-            let module = &self.graph.nodes[id];
-            lines.push(section("Selected module"));
-            lines.push(Line::raw(module.name.clone()));
-            lines.push(Line::raw(format!(
-                "{} direct submodules · {} imports",
-                self.graph.child_modules(id).len(),
-                self.graph.outgoing(id, Relation::Imports).len()
-            )));
-        }
-        lines.push(Line::raw("Static candidates, not runtime behavior."));
+        lines.push(Line::raw("Area = indexed lines"));
         lines
     }
     fn draw_search(&self, frame: &mut Frame, bounds: Rect) {
@@ -864,7 +896,7 @@ impl App {
         } else if self.interface_lens.is_some() {
             "Interface map"
         } else if self.at_product_overview() {
-            "Overview"
+            "Treemap"
         } else {
             match self.view {
                 View::Structure => "Structure",
@@ -881,7 +913,7 @@ impl App {
                         .fg(Color::Cyan)
                         .add_modifier(Modifier::BOLD),
                 ),
-                if self.graph_lens.is_some() { Line::raw("Static imports only · grouped by source directory · one hop") } else if self.interface_lens.is_some() { Line::raw("Static evidence only · EDIT: hunk overlap · LINK: related evidence") } else if self.view == View::Changes { Line::from(self.change_summary()) } else if self.at_product_overview() { Line::from(format!("{} modules · {} interfaces · {} warnings · indexed in {:.0?}", self.graph.of_kind(Kind::Module).len(), self.graph.of_kind(Kind::Interface).len(), self.graph.warnings.len(), self.elapsed)) } else { Line::from(format!(
+                if self.graph_lens.is_some() { Line::raw("Static imports only · grouped by source directory · one hop") } else if self.interface_lens.is_some() { Line::raw("Static evidence only · EDIT: hunk overlap · LINK: related evidence") } else if self.view == View::Changes { Line::from(self.change_summary()) } else if self.at_product_overview() { Line::from(format!("{} · {} lines · area=lines · color=edits · r refresh", self.graph.nodes[self.scope].name, self.product_map.metric(self.scope).lines)) } else { Line::from(format!(
                     "{} modules · {} symbols · {} entries · {} interfaces · {} imports · {} warnings · {:.0?}",
                     self.graph.of_kind(Kind::Module).len(),
                     self.graph.of_kind(Kind::Symbol).len(),
@@ -929,19 +961,23 @@ impl App {
         if self.at_product_overview() {
             let panes = Layout::default()
                 .direction(Direction::Horizontal)
-                .constraints([Constraint::Percentage(36), Constraint::Percentage(64)])
+                .constraints([Constraint::Percentage(64), Constraint::Percentage(36)])
                 .split(sections[1]);
-            self.list(
+            self.product_map.draw(
                 frame,
                 panes[0],
-                "Root modules",
-                self.left_nodes(),
-                self.left,
-                true,
+                &self.graph,
+                &self.left_nodes(),
+                self.left_id(),
+                if self.scope == 0 {
+                    "Product map"
+                } else {
+                    "Module map"
+                },
             );
             frame.render_widget(
                 Paragraph::new(self.product_overview())
-                    .block(border("Product map", false))
+                    .block(border("Map details", false))
                     .wrap(Wrap { trim: false }),
                 panes[1],
             );
@@ -1206,6 +1242,8 @@ pub fn run(
         app.switch(View::Interfaces);
     } else if entries {
         app.switch(View::Entrypoints);
+    } else {
+        app.load_changes();
     }
     let mut term = enter()?;
     let result = (|| -> Result<(), Box<dyn Error>> {

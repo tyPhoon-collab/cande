@@ -16,6 +16,7 @@ pub struct ChangeLens {
     pub without_current_lines: usize,
     pub matches: BTreeMap<Id, Vec<Id>>,
     lines: BTreeMap<String, Lines>,
+    stale_paths: BTreeSet<String>,
 }
 
 fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
@@ -68,6 +69,14 @@ impl Lines {
     }
 }
 impl ChangeLens {
+    // Current-side Git additions/modifications, not deletions or churn history.
+    // Stale evidence is unknown, never an assumed zero.
+    pub fn changed_line_count(&self, loc: &Location) -> Option<usize> {
+        if self.stale_paths.contains(&loc.path) {
+            return None;
+        }
+        Some(self.ranges_for(loc).iter().map(|&(a, b)| b - a + 1).sum())
+    }
     pub fn ranges_for(&self, loc: &Location) -> Vec<(usize, usize)> {
         match self.lines.get(&loc.path) {
             Some(Lines::All) => vec![(loc.line, loc.end_line)],
@@ -144,6 +153,7 @@ impl ChangeLens {
             if !fs::read_to_string(root.join(path)).is_ok_and(|s| graph.source_is_current(path, &s))
             {
                 result.stale += 1;
+                result.stale_paths.insert(path.to_owned());
                 continue;
             }
             lines.insert(path.to_owned(), current);
@@ -289,6 +299,14 @@ mod tests {
         fs::write(root.join("with space.ts"), "a\nX\nC\n").unwrap();
         let stale = ChangeLens::load(&root, &g).unwrap();
         assert_eq!(stale.stale, 1);
+        assert_eq!(
+            stale.changed_line_count(g.nodes[ids[1]].location.as_ref().unwrap()),
+            None
+        );
+        assert_eq!(
+            stale.changed_line_count(g.nodes[ids[3]].location.as_ref().unwrap()),
+            Some(1)
+        );
         assert_eq!(
             stale.matches.keys().copied().collect::<Vec<_>>(),
             vec![ids[3]]
