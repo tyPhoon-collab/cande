@@ -767,6 +767,87 @@ impl App {
             None => "Git change lens not loaded".into(),
         }
     }
+    // The root structure selection is the product overview, not an arbitrary
+    // first module's source. Enter/right still follows the ordinary hierarchy.
+    fn at_product_overview(&self) -> bool {
+        self.view == View::Structure
+            && self.scope == 0
+            && self.focus == 0
+            && self.mode == Mode::Overview
+    }
+    fn product_overview(&self) -> Vec<Line<'static>> {
+        let section = |title: &str| {
+            Line::styled(
+                title.to_owned(),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            )
+        };
+        let mut lines = vec![section("Explore the product")];
+        lines.push(Line::raw("1  Structure    What is it made of?"));
+        lines.push(Line::raw("2  Entrypoints  Where does it start?"));
+        lines.push(Line::raw("3  Interfaces   What crosses boundaries?"));
+        lines.push(Line::raw("4  Changes      What changed?"));
+        lines.push(Line::raw(""));
+        let mut launch_count = 0;
+        let mut pending: Vec<_> = self
+            .graph
+            .entry_children(0)
+            .into_iter()
+            .filter(|&id| self.graph.nodes[id].name == crate::model::LAUNCH_GROUP_LABEL)
+            .collect();
+        while let Some(id) = pending.pop() {
+            if self.graph.nodes[id].kind == Kind::Entrypoint {
+                launch_count += 1;
+            } else {
+                pending.extend(self.graph.entry_children(id));
+            }
+        }
+        lines.push(section("Detected boundaries"));
+        lines.push(Line::raw(format!("{launch_count} launch candidates")));
+        for id in self.graph.interface_children(0) {
+            lines.push(Line::raw(format!(
+                "{}  {}",
+                self.graph.nodes[id].name,
+                self.graph.interface_children(id).len()
+            )));
+        }
+        lines.push(Line::raw(""));
+        if let Some(id) = self.left_id() {
+            let module = &self.graph.nodes[id];
+            lines.push(section("Selected module"));
+            lines.push(Line::raw(module.name.clone()));
+            lines.push(Line::raw(format!(
+                "{} direct submodules · {} imports",
+                self.graph.child_modules(id).len(),
+                self.graph.outgoing(id, Relation::Imports).len()
+            )));
+        }
+        lines.push(Line::raw("Static candidates, not runtime behavior."));
+        lines
+    }
+    fn draw_search(&self, frame: &mut Frame, bounds: Rect) {
+        if let Some(query) = &self.search {
+            let width = (bounds.width * 4 / 5).max(1);
+            let height = (bounds.height * 3 / 4).max(1);
+            let area = Rect::new(
+                bounds.x + (bounds.width - width) / 2,
+                bounds.y + (bounds.height - height) / 2,
+                width,
+                height,
+            );
+            frame.render_widget(ratatui::widgets::Clear, area);
+            self.list(
+                frame,
+                area,
+                &format!("/ {query} · Enter jump · Esc close"),
+                self.graph.search(query),
+                self.search_idx,
+                true,
+            );
+        }
+    }
     fn draw(&self, frame: &mut Frame) {
         let bounds = frame.area();
         let sections = Layout::default()
@@ -782,6 +863,8 @@ impl App {
             "Local import graph"
         } else if self.interface_lens.is_some() {
             "Interface map"
+        } else if self.at_product_overview() {
+            "Overview"
         } else {
             match self.view {
                 View::Structure => "Structure",
@@ -798,7 +881,7 @@ impl App {
                         .fg(Color::Cyan)
                         .add_modifier(Modifier::BOLD),
                 ),
-                if self.graph_lens.is_some() { Line::raw("Static imports only · grouped by source directory · one hop") } else if self.interface_lens.is_some() { Line::raw("Static evidence only · EDIT: hunk overlap · LINK: related evidence") } else if self.view == View::Changes { Line::from(self.change_summary()) } else { Line::from(format!(
+                if self.graph_lens.is_some() { Line::raw("Static imports only · grouped by source directory · one hop") } else if self.interface_lens.is_some() { Line::raw("Static evidence only · EDIT: hunk overlap · LINK: related evidence") } else if self.view == View::Changes { Line::from(self.change_summary()) } else if self.at_product_overview() { Line::from(format!("{} modules · {} interfaces · {} warnings · indexed in {:.0?}", self.graph.of_kind(Kind::Module).len(), self.graph.of_kind(Kind::Interface).len(), self.graph.warnings.len(), self.elapsed)) } else { Line::from(format!(
                     "{} modules · {} symbols · {} entries · {} interfaces · {} imports · {} warnings · {:.0?}",
                     self.graph.of_kind(Kind::Module).len(),
                     self.graph.of_kind(Kind::Symbol).len(),
@@ -841,6 +924,39 @@ impl App {
                     .wrap(Wrap { trim: true }),
                 sections[2],
             );
+            return;
+        }
+        if self.at_product_overview() {
+            let panes = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Percentage(36), Constraint::Percentage(64)])
+                .split(sections[1]);
+            self.list(
+                frame,
+                panes[0],
+                "Root modules",
+                self.left_nodes(),
+                self.left,
+                true,
+            );
+            frame.render_widget(
+                Paragraph::new(self.product_overview())
+                    .block(border("Product map", false))
+                    .wrap(Wrap { trim: false }),
+                panes[1],
+            );
+            let footer = if self.status.is_empty() {
+                "j/k select · l/Enter explore · 2 entries · 3 interfaces · 4 changes · / search · g graph · r refresh · q quit"
+            } else {
+                &self.status
+            };
+            frame.render_widget(
+                Paragraph::new(footer)
+                    .block(Block::default().borders(Borders::TOP))
+                    .wrap(Wrap { trim: true }),
+                sections[2],
+            );
+            self.draw_search(frame, bounds);
             return;
         }
         let panes = if self.focus == 2 {
@@ -937,25 +1053,7 @@ impl App {
                 .wrap(Wrap { trim: true }),
             sections[2],
         );
-        if let Some(query) = &self.search {
-            let width = (bounds.width * 4 / 5).max(1);
-            let height = (bounds.height * 3 / 4).max(1);
-            let area = Rect::new(
-                bounds.x + (bounds.width - width) / 2,
-                bounds.y + (bounds.height - height) / 2,
-                width,
-                height,
-            );
-            frame.render_widget(ratatui::widgets::Clear, area);
-            self.list(
-                frame,
-                area,
-                &format!("/ {query} · Enter jump · Esc close"),
-                self.graph.search(query),
-                self.search_idx,
-                true,
-            );
-        }
+        self.draw_search(frame, bounds);
     }
     fn list(
         &self,
@@ -1234,6 +1332,67 @@ mod tests {
         assert_eq!(a.preview_target(), Some(caller));
         a.key(key('g'));
         assert_eq!(a.preview_target(), Some(handler));
+    }
+    #[test]
+    fn overview_first_and_progressive_disclosure() {
+        let mut g = Graph::new("demo".into());
+        let module = g.add(Kind::Module, "primary".into(), String::new(), None);
+        let symbol = g.add(
+            Kind::Symbol,
+            "implementation_detail".into(),
+            String::new(),
+            None,
+        );
+        g.link(0, module, Relation::Contains);
+        g.link(module, symbol, Relation::Contains);
+        let launch = g.add(
+            Kind::EntryGroup,
+            crate::model::LAUNCH_GROUP_LABEL.into(),
+            String::new(),
+            None,
+        );
+        let folder = g.add(Kind::EntryGroup, "main.ts".into(), String::new(), None);
+        let entry = g.add(Kind::Entrypoint, "run".into(), String::new(), None);
+        g.link(0, launch, Relation::Contains);
+        g.link(launch, folder, Relation::Contains);
+        g.link(folder, entry, Relation::Contains);
+        let group = g.add(
+            Kind::InterfaceGroup,
+            "MCP tools".into(),
+            String::new(),
+            None,
+        );
+        let interface = g.add(Kind::Interface, "read".into(), String::new(), None);
+        g.link(0, group, Relation::Contains);
+        g.link(group, interface, Relation::Contains);
+        let mut a = App::new(PathBuf::from("."), g, Duration::ZERO);
+        let mut t = Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        let render = |t: &mut Terminal<ratatui::backend::TestBackend>, a: &App| {
+            t.draw(|f| a.draw(f)).unwrap();
+            t.backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect::<String>()
+        };
+        let screen = render(&mut t, &a);
+        assert!(screen.contains("Product map"));
+        assert!(screen.contains("1 launch candidates"));
+        assert!(screen.contains("MCP tools  1"));
+        assert!(!screen.contains("implementation_detail"));
+        let key = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+        a.key(key('l'));
+        assert!(!a.at_product_overview());
+        assert_eq!(a.selected(), Some(symbol));
+        let screen = render(&mut t, &a);
+        assert!(screen.contains("implementation_detail"));
+        a.key(key('1'));
+        assert!(a.at_product_overview());
+        a.key(key('/'));
+        assert!(render(&mut t, &a).contains("Enter jump"));
+        a.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(a.at_product_overview());
     }
     #[test]
     fn navigation_search_and_render() {

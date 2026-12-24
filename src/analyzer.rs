@@ -54,7 +54,7 @@ enum EntryClass {
 impl EntryClass {
     fn label(self) -> &'static str {
         match self {
-            Self::Launch => "1 Launch",
+            Self::Launch => crate::model::LAUNCH_GROUP_LABEL,
             Self::Callable => "2 Callables",
             Self::Type => "3 Types",
             Self::Value => "4 Values",

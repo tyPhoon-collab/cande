@@ -3,6 +3,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 pub type Id = usize;
 
+pub const LAUNCH_GROUP_LABEL: &str = "1 Launch";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub enum Kind {
     Product,
