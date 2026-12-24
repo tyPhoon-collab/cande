@@ -1,0 +1,260 @@
+//! Static evidence map for a single interface; does not imply runtime data flow.
+use crate::{
+    changes::ChangeLens,
+    model::{Graph, Id, Kind},
+};
+use ratatui::{
+    Frame,
+    layout::{Alignment, Constraint, Direction, Layout, Rect},
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
+    widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap},
+};
+
+pub(super) struct InterfaceLens {
+    anchor: Id,
+    focus: usize,
+    selected: [usize; 2],
+}
+
+fn is_usage(graph: &Graph, id: Id) -> bool {
+    matches!(
+        graph.nodes[id].site_role.as_deref(),
+        Some("caller" | "sender" | "sender candidate")
+    )
+}
+
+pub(super) fn interface_for(graph: &Graph, id: Id) -> Option<Id> {
+    match graph.nodes[id].kind {
+        Kind::Interface => Some(id),
+        Kind::InterfaceSite => {
+            let parent = graph.interface_parent(id);
+            (graph.nodes[parent].kind == Kind::Interface).then_some(parent)
+        }
+        _ => None,
+    }
+}
+
+impl InterfaceLens {
+    pub(super) fn new(graph: &Graph, id: Id) -> Option<Self> {
+        let anchor = interface_for(graph, id)?;
+        let mut lens = Self {
+            anchor,
+            focus: 1,
+            selected: [0; 2],
+        };
+        if id != anchor {
+            let side = if is_usage(graph, id) { 0 } else { 1 };
+            lens.focus = side * 2;
+            lens.selected[side] = lens
+                .sites(graph, side)
+                .iter()
+                .position(|&s| s == id)
+                .unwrap_or(0);
+        }
+        Some(lens)
+    }
+    pub(super) fn anchor(&self) -> Id {
+        self.anchor
+    }
+    fn sites(&self, graph: &Graph, side: usize) -> Vec<Id> {
+        graph
+            .interface_children(self.anchor)
+            .into_iter()
+            .filter(|&id| {
+                graph.nodes[id].kind == Kind::InterfaceSite && is_usage(graph, id) == (side == 0)
+            })
+            .collect()
+    }
+    pub(super) fn selected(&self, graph: &Graph) -> Option<Id> {
+        if self.focus == 1 {
+            return Some(self.anchor);
+        }
+        let side = self.focus / 2;
+        self.sites(graph, side).get(self.selected[side]).copied()
+    }
+    pub(super) fn move_horizontal(&mut self, delta: i32) {
+        self.focus = (self.focus as i32 + delta).clamp(0, 2) as usize;
+    }
+    pub(super) fn move_vertical(&mut self, graph: &Graph, delta: i32) {
+        if self.focus != 1 {
+            let side = self.focus / 2;
+            self.selected[side] = (self.selected[side] as i32 + delta)
+                .clamp(0, self.sites(graph, side).len().saturating_sub(1) as i32)
+                as usize;
+        }
+    }
+    pub(super) fn change_label(&self, changes: Option<&ChangeLens>, id: Id) -> &'static str {
+        match changes.and_then(|c| c.matches.get(&self.anchor)) {
+            Some(ids) if ids.contains(&id) => "EDIT",
+            Some(_) => "LINK",
+            None => "",
+        }
+    }
+    pub(super) fn draw(
+        &self,
+        frame: &mut Frame,
+        area: Rect,
+        graph: &Graph,
+        changes: Option<&ChangeLens>,
+        preview: Vec<Line<'static>>,
+        scroll: u16,
+    ) {
+        let sections = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
+            .split(area);
+        let columns = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([
+                Constraint::Percentage(35),
+                Constraint::Length(3),
+                Constraint::Min(12),
+                Constraint::Length(3),
+                Constraint::Percentage(35),
+            ])
+            .split(sections[0]);
+        for (side, col, title) in [(0, 0, "Usage sites"), (1, 4, "Other evidence")] {
+            let sites = self.sites(graph, side);
+            let items: Vec<_> = sites
+                .iter()
+                .map(|&id| {
+                    let node = &graph.nodes[id];
+                    let label = self.change_label(changes, id);
+                    let mut spans = Vec::new();
+                    if !label.is_empty() {
+                        spans.push(Span::styled(
+                            format!("[{label}] "),
+                            Style::default().fg(if label == "EDIT" {
+                                Color::Yellow
+                            } else {
+                                Color::Cyan
+                            }),
+                        ));
+                    }
+                    spans.push(Span::raw(node.name.clone()));
+                    ListItem::new(Line::from(spans))
+                })
+                .collect();
+            let active = self.focus == side * 2;
+            let state = &mut ListState::default();
+            if active && !sites.is_empty() {
+                state.select(Some(self.selected[side]));
+            }
+            frame.render_stateful_widget(
+                List::new(items)
+                    .block(panel(&format!("{title} ({})", sites.len()), active))
+                    .highlight_style(Style::default().fg(Color::Black).bg(Color::Cyan))
+                    .highlight_symbol("› "),
+                columns[col],
+                state,
+            );
+            if !sites.is_empty() {
+                let connector = columns[if side == 0 { 1 } else { 3 }];
+                if connector.height > 0 {
+                    frame.render_widget(
+                        Paragraph::new("───").style(Style::default().fg(Color::Cyan)),
+                        Rect::new(
+                            connector.x,
+                            connector.y + connector.height / 2,
+                            connector.width,
+                            1,
+                        ),
+                    );
+                }
+            }
+        }
+        let anchor = &graph.nodes[self.anchor];
+        let mut center = vec![Line::styled(
+            anchor.name.clone(),
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        )];
+        if let Some(info) = &anchor.interface {
+            center.push(Line::raw(info.protocol.clone()));
+            center.push(Line::raw(info.confidence.clone()));
+        }
+        if let Some(ids) = changes.and_then(|c| c.matches.get(&self.anchor)) {
+            center.push(Line::styled(
+                format!("{} edited site(s)", ids.len()),
+                Style::default().fg(Color::Yellow),
+            ));
+        }
+        frame.render_widget(
+            Paragraph::new(center)
+                .alignment(Alignment::Center)
+                .wrap(Wrap { trim: true })
+                .block(panel("Interface", self.focus == 1)),
+            columns[2],
+        );
+        frame.render_widget(
+            Paragraph::new(preview)
+                .block(panel("Evidence / source", false))
+                .wrap(Wrap { trim: false })
+                .scroll((scroll, 0)),
+            sections[1],
+        );
+    }
+}
+fn panel(title: &str, active: bool) -> Block<'_> {
+    Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(if active { Color::Cyan } else { Color::Gray }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Location, Relation};
+    #[test]
+    fn separates_usage_from_other_evidence_and_preserves_exact_sites() {
+        let mut graph = Graph::new("demo".into());
+        let entry = graph.add(Kind::Interface, "channel".into(), String::new(), None);
+        let other = graph.add(Kind::Interface, "other".into(), String::new(), None);
+        let mut add = |parent, role: &str, path: &str, line| {
+            let id = graph.add(
+                Kind::InterfaceSite,
+                role.into(),
+                String::new(),
+                Some(Location {
+                    path: path.into(),
+                    line,
+                    end_line: line,
+                }),
+            );
+            graph.nodes[id].site_role = Some(role.into());
+            graph.link(parent, id, Relation::Contains);
+            id
+        };
+        let handler = add(entry, "handler", "main.ts", 8);
+        let usage = add(entry, "caller", "preload.ts", 42);
+        add(other, "caller", "unrelated.ts", 5);
+        let mut changes = ChangeLens::default();
+        changes.matches.insert(entry, vec![handler]);
+        let mut lens = InterfaceLens::new(&graph, handler).unwrap();
+        assert_eq!(lens.selected(&graph), Some(handler));
+        assert_eq!(lens.change_label(Some(&changes), handler), "EDIT");
+        lens.move_horizontal(-1);
+        assert_eq!(lens.selected(&graph), Some(entry));
+        lens.move_horizontal(-1);
+        assert_eq!(lens.selected(&graph), Some(usage));
+        assert_eq!(lens.change_label(Some(&changes), usage), "LINK");
+        assert_eq!(graph.nodes[usage].location.as_ref().unwrap().line, 42);
+        assert_eq!(lens.sites(&graph, 0), vec![usage]);
+        let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+        t.draw(|f| lens.draw(f, f.area(), &graph, Some(&changes), vec![], 0))
+            .unwrap();
+        let screen: String = t
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(screen.contains("[EDIT] handler"));
+        assert!(screen.contains("[LINK] caller"));
+        assert!(screen.contains("Usage sites (1)"));
+    }
+}

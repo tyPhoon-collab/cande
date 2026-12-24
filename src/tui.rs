@@ -1,5 +1,7 @@
 mod graph_lens;
+mod interface_lens;
 use graph_lens::GraphLens;
+use interface_lens::InterfaceLens;
 
 use crate::{
     analyzer,
@@ -68,6 +70,7 @@ struct App {
     preview_cache: RefCell<PreviewCache>,
     changes: Option<Result<ChangeLens, String>>,
     graph_lens: Option<GraphLens>,
+    interface_lens: Option<InterfaceLens>,
 }
 impl App {
     fn new(root: PathBuf, graph: Graph, elapsed: Duration) -> Self {
@@ -89,6 +92,7 @@ impl App {
             preview_cache: RefCell::new(PreviewCache::default()),
             changes: None,
             graph_lens: None,
+            interface_lens: None,
         }
     }
     fn left_nodes(&self) -> Vec<Id> {
@@ -335,6 +339,7 @@ impl App {
                 KeyCode::Char('g') | KeyCode::Esc => self.graph_lens = None,
                 KeyCode::Char('r') => {
                     self.graph_lens = None;
+                    self.interface_lens = None;
                     self.refresh();
                 }
                 KeyCode::Char('h') | KeyCode::Left => lens.move_horizontal(-1),
@@ -346,6 +351,51 @@ impl App {
                 KeyCode::Char('e') => {
                     if let Some(id) = lens.selected_module(&self.graph) {
                         return Action::Editor(id);
+                    }
+                }
+                KeyCode::PageDown => {
+                    self.scroll = self.scroll.saturating_add(5);
+                    return Action::None;
+                }
+                KeyCode::PageUp => {
+                    self.scroll = self.scroll.saturating_sub(5);
+                    return Action::None;
+                }
+                _ => {}
+            }
+            self.scroll = 0;
+            return Action::None;
+        }
+        if let Some(lens) = self.interface_lens.as_mut() {
+            match key.code {
+                KeyCode::Char('q') => return Action::Quit,
+                KeyCode::Char('g') | KeyCode::Esc | KeyCode::Backspace => {
+                    self.interface_lens = None
+                }
+                KeyCode::Char('r') => {
+                    self.interface_lens = None;
+                    self.refresh();
+                }
+                KeyCode::Char('h') | KeyCode::Left => lens.move_horizontal(-1),
+                KeyCode::Char('l') | KeyCode::Right => lens.move_horizontal(1),
+                KeyCode::Char('j') | KeyCode::Down => lens.move_vertical(&self.graph, 1),
+                KeyCode::Char('k') | KeyCode::Up => lens.move_vertical(&self.graph, -1),
+                KeyCode::Char('e') | KeyCode::Enter => {
+                    if let Some(id) = lens.selected(&self.graph)
+                        && self.graph.nodes[id].kind == Kind::InterfaceSite
+                    {
+                        if key.code == KeyCode::Char('e') {
+                            return Action::Editor(id);
+                        }
+                        self.scroll = 0;
+                    }
+                }
+                KeyCode::Char('m') => {
+                    if let Some(module) = lens
+                        .selected(&self.graph)
+                        .and_then(|id| self.graph.module_for(id))
+                    {
+                        self.graph_lens = Some(GraphLens::new(module));
                     }
                 }
                 KeyCode::PageDown => {
@@ -455,7 +505,15 @@ impl App {
                 }
             }
             KeyCode::Char('g') => {
-                if let Some(module) = self.selected().and_then(|id| self.graph.module_for(id)) {
+                if let Some(lens) = self
+                    .selected()
+                    .and_then(|id| InterfaceLens::new(&self.graph, id))
+                {
+                    self.interface_lens = Some(lens);
+                    self.scroll = 0;
+                } else if let Some(module) =
+                    self.selected().and_then(|id| self.graph.module_for(id))
+                {
                     self.graph_lens = Some(GraphLens::new(module));
                     self.scroll = 0;
                 } else {
@@ -519,6 +577,9 @@ impl App {
         if let Some(lens) = &self.graph_lens {
             return lens.selected_module(&self.graph);
         }
+        if let Some(lens) = &self.interface_lens {
+            return lens.selected(&self.graph);
+        }
         let id = self.selected()?;
         if self.view == View::Changes && self.graph.nodes[id].kind == Kind::Interface {
             return self
@@ -541,6 +602,9 @@ impl App {
                         .unwrap_or_else(|| "No dependency in this direction".into()),
                 )];
             }
+            if self.interface_lens.is_some() {
+                return vec![Line::raw("No static evidence on this side.")];
+            }
             if self.view == View::Changes {
                 return vec![
                     Line::from(self.change_summary()),
@@ -553,6 +617,7 @@ impl App {
             return vec![Line::from("No matching source modules.")];
         };
         let node = &self.graph.nodes[id];
+        let map_preview = self.interface_lens.is_some() && self.graph_lens.is_none();
         let mut lines = vec![
             Line::styled(
                 node.name.clone(),
@@ -563,7 +628,38 @@ impl App {
             Line::from(format!("{:?} · {}", node.kind, node.detail)),
             Line::from(""),
         ];
-        if self.view == View::Changes && self.graph_lens.is_none() {
+        if let Some(lens) = self
+            .interface_lens
+            .as_ref()
+            .filter(|_| self.graph_lens.is_none())
+        {
+            if id == lens.anchor() {
+                lines.push(Line::raw(
+                    "Static interface evidence, not runtime reachability.",
+                ));
+                lines.push(Line::raw("h/l to select a source site. EDIT = hunk overlap; LINK = same interface, no overlap established."));
+                return lines;
+            }
+            let label = lens.change_label(self.active_changes(), id);
+            lines.truncate(1);
+            if let Some(loc) = &node.location {
+                lines.push(Line::raw(format!(
+                    "{}:{}–{}",
+                    loc.path, loc.line, loc.end_line
+                )));
+            }
+            if label == "EDIT" {
+                lines.push(Line::raw("EDIT: current-side Git hunk overlaps this site."));
+            } else if label == "LINK" {
+                lines.push(Line::raw(
+                    "LINK: related static evidence; changed-line overlap not established.",
+                ));
+            } else {
+                lines.push(Line::raw(
+                    "Static interface evidence; runtime use not verified.",
+                ));
+            }
+        } else if self.view == View::Changes && self.graph_lens.is_none() {
             if let Some(entry) = self.left_id() {
                 lines.push(Line::from(format!(
                     "Interface: {}",
@@ -590,7 +686,7 @@ impl App {
             }
             lines.push(Line::from(""));
         }
-        if let Some(module) = self.graph.module_for(id) {
+        if !map_preview && let Some(module) = self.graph.module_for(id) {
             lines.push(Line::from(format!(
                 "Module imports: {} · imported by: {}",
                 self.graph.outgoing(module, Relation::Imports).len(),
@@ -625,11 +721,13 @@ impl App {
                     lines.push(Line::from(format!("+{} more ranges", ranges.len() - 8)));
                 }
             }
-            lines.push(Line::from(format!(
-                "{}:{}–{}",
-                loc.path, loc.line, loc.end_line
-            )));
-            lines.push(Line::from(""));
+            if !map_preview {
+                lines.push(Line::from(format!(
+                    "{}:{}–{}",
+                    loc.path, loc.line, loc.end_line
+                )));
+                lines.push(Line::from(""));
+            }
             match fs::read_to_string(self.root.join(&loc.path)) {
                 Ok(src) if self.graph.source_is_current(&loc.path, &src) => {
                     let revision = self.graph.source_revisions[&loc.path];
@@ -648,6 +746,12 @@ impl App {
             }
         }
         lines
+    }
+    fn active_changes(&self) -> Option<&ChangeLens> {
+        if self.view != View::Changes {
+            return None;
+        }
+        self.changes.as_ref()?.as_ref().ok()
     }
     fn change_summary(&self) -> String {
         match &self.changes {
@@ -676,6 +780,8 @@ impl App {
         let root = &self.graph.nodes[0].name;
         let view = if self.graph_lens.is_some() {
             "Local import graph"
+        } else if self.interface_lens.is_some() {
+            "Interface map"
         } else {
             match self.view {
                 View::Structure => "Structure",
@@ -692,7 +798,7 @@ impl App {
                         .fg(Color::Cyan)
                         .add_modifier(Modifier::BOLD),
                 ),
-                if self.graph_lens.is_some() { Line::raw("Static imports only · grouped by source directory · one hop") } else if self.view == View::Changes { Line::from(self.change_summary()) } else { Line::from(format!(
+                if self.graph_lens.is_some() { Line::raw("Static imports only · grouped by source directory · one hop") } else if self.interface_lens.is_some() { Line::raw("Static evidence only · EDIT: hunk overlap · LINK: related evidence") } else if self.view == View::Changes { Line::from(self.change_summary()) } else { Line::from(format!(
                     "{} modules · {} symbols · {} entries · {} interfaces · {} imports · {} warnings · {:.0?}",
                     self.graph.of_kind(Kind::Module).len(),
                     self.graph.of_kind(Kind::Symbol).len(),
@@ -714,6 +820,23 @@ impl App {
             lens.draw(frame, sections[1], &self.graph, self.preview(), self.scroll);
             frame.render_widget(
                 Paragraph::new("h/l column · j/k select · Enter expand/center · Backspace history · PgUp/PgDn source · e editor · r re-index & close · g/Esc close · q quit")
+                    .block(Block::default().borders(Borders::TOP))
+                    .wrap(Wrap { trim: true }),
+                sections[2],
+            );
+            return;
+        }
+        if let Some(lens) = &self.interface_lens {
+            lens.draw(
+                frame,
+                sections[1],
+                &self.graph,
+                self.active_changes(),
+                self.preview(),
+                self.scroll,
+            );
+            frame.render_widget(
+                Paragraph::new("h/l column · j/k select site · PgUp/PgDn source · m module imports · e editor · r re-index & close · g/Esc close · q quit")
                     .block(Block::default().borders(Borders::TOP))
                     .wrap(Wrap { trim: true }),
                 sections[2],
@@ -1072,6 +1195,45 @@ mod tests {
         assert_eq!(a.selected(), Some(site));
         let mut t = Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
         t.draw(|f| a.draw(f)).unwrap();
+    }
+    #[test]
+    fn change_interface_map_navigates_to_related_site_and_imports() {
+        let mut g = Graph::new("demo".into());
+        let ep = g.add(Kind::Interface, "channel".into(), String::new(), None);
+        let handler = g.add(Kind::InterfaceSite, "handler".into(), String::new(), None);
+        let caller = g.add(
+            Kind::InterfaceSite,
+            "caller".into(),
+            String::new(),
+            Some(crate::model::Location {
+                path: "preload.ts".into(),
+                line: 42,
+                end_line: 42,
+            }),
+        );
+        g.nodes[handler].site_role = Some("handler".into());
+        g.nodes[caller].site_role = Some("caller".into());
+        g.link(ep, handler, Relation::Contains);
+        g.link(ep, caller, Relation::Contains);
+        let module = g.add(Kind::Module, "preload".into(), String::new(), None);
+        g.link(caller, module, Relation::DefinedIn);
+        let mut a = App::new(PathBuf::from("."), g, Duration::ZERO);
+        let mut changes = ChangeLens::default();
+        changes.matches.insert(ep, vec![handler]);
+        a.changes = Some(Ok(changes));
+        a.switch(View::Changes);
+        let key = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+        a.key(key('g'));
+        assert_eq!(a.preview_target(), Some(ep));
+        a.key(key('h'));
+        assert_eq!(a.preview_target(), Some(caller));
+        assert!(matches!(a.key(key('e')), Action::Editor(id) if id == caller));
+        a.key(key('m'));
+        assert_eq!(a.preview_target(), Some(module));
+        a.key(key('g'));
+        assert_eq!(a.preview_target(), Some(caller));
+        a.key(key('g'));
+        assert_eq!(a.preview_target(), Some(handler));
     }
     #[test]
     fn navigation_search_and_render() {
