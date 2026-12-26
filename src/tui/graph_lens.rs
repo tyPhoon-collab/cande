@@ -156,9 +156,15 @@ impl GraphLens {
             None => {}
         }
     }
-    pub(super) fn back(&mut self) {
+    pub(super) fn at_center(&self) -> bool {
+        self.focus == 1
+    }
+    pub(super) fn back(&mut self) -> bool {
         if let Some(id) = self.history.pop() {
             self.reset(id);
+            true
+        } else {
+            false
         }
     }
     pub(super) fn draw(

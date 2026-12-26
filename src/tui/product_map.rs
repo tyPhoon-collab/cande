@@ -19,6 +19,55 @@ pub(super) struct Metric {
     pub changed: Option<usize>,
 }
 
+/// Cardinal movement is based on the rectangles actually rendered, never
+/// the order of module weights. Prefer candidates whose perpendicular
+/// projection overlaps the selected tile, then the closest edges.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum MapDirection {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+pub(super) fn neighbor(tiles: &[(Id, Rect)], selected: Id, direction: MapDirection) -> Option<Id> {
+    let origin = tiles.iter().find(|(id, _)| *id == selected)?.1;
+    let axes = |r: Rect| {
+        let x = (i32::from(r.x), i32::from(r.right()));
+        // Rows occupy about twice the physical space of columns.
+        let y = (2 * i32::from(r.y), 2 * i32::from(r.bottom()));
+        match direction {
+            MapDirection::Left => ((-x.1, -x.0), y),
+            MapDirection::Right => (x, y),
+            MapDirection::Up => ((-y.1, -y.0), x),
+            MapDirection::Down => (y, x),
+        }
+    };
+    let (primary, cross) = axes(origin);
+    tiles
+        .iter()
+        .filter_map(|&(id, rect)| {
+            if id == selected {
+                return None;
+            }
+            let (p, c) = axes(rect);
+            let forward = p.0 + p.1 - primary.0 - primary.1;
+            if forward <= 0 {
+                return None;
+            }
+            let primary_gap = (p.0 - primary.1).max(0);
+            let cross_gap = (c.0 - cross.1).max(cross.0 - c.1).max(0);
+            let aligned = c.0 < cross.1 && cross.0 < c.1;
+            let cross_center = (c.0 + c.1 - cross.0 - cross.1).abs();
+            Some((
+                (!aligned, primary_gap + cross_gap, cross_center, forward, id),
+                id,
+            ))
+        })
+        .min_by_key(|(rank, _)| *rank)
+        .map(|(_, id)| id)
+}
+
 pub(super) struct ProductMap {
     metrics: BTreeMap<Id, Metric>,
 }
@@ -91,6 +140,9 @@ impl ProductMap {
         split(area, &weights, &mut tiles);
         tiles
     }
+    pub(super) fn visible_tiles(&self, area: Rect, ids: &[Id]) -> Vec<(Id, Rect)> {
+        self.tiles(Block::default().borders(Borders::ALL).inner(area), ids)
+    }
     pub(super) fn draw(
         &self,
         frame: &mut Frame,
@@ -104,9 +156,8 @@ impl ProductMap {
             .title(title.to_owned())
             .borders(Borders::ALL)
             .border_style(Style::default().fg(Color::DarkGray));
-        let inner = outer.inner(area);
         frame.render_widget(outer, area);
-        for (id, tile) in self.tiles(inner, ids) {
+        for (id, tile) in self.visible_tiles(area, ids) {
             let metric = self.metric(id);
             let active = selected == Some(id);
             let (bg, fg) = colors(metric);
@@ -286,6 +337,26 @@ mod tests {
         assert_eq!(tiles[0].1.width, 90);
         assert_eq!(tiles[1].1.width, 10);
         assert_ne!(tiles[0].1, tiles[1].1);
+    }
+    #[test]
+    fn cardinal_selection_prefers_aligned_tiles_and_never_wraps() {
+        use MapDirection::*;
+        let tiles = [
+            (1, Rect::new(0, 0, 20, 10)),
+            (2, Rect::new(20, 0, 10, 5)),
+            (3, Rect::new(20, 5, 10, 5)),
+            (4, Rect::new(0, 10, 20, 5)),
+            (5, Rect::new(20, 10, 10, 5)),
+        ];
+        assert_eq!(neighbor(&tiles, 2, Down), Some(3));
+        assert_eq!(neighbor(&tiles, 3, Up), Some(2));
+        assert_eq!(neighbor(&tiles, 2, Left), Some(1));
+        assert_eq!(neighbor(&tiles, 4, Right), Some(5));
+        assert_eq!(neighbor(&tiles, 4, Up), Some(1));
+        assert_eq!(neighbor(&tiles, 1, Down), Some(4));
+        assert_eq!(neighbor(&tiles, 2, Right), None);
+        assert_eq!(neighbor(&tiles, 1, Left), None);
+        assert_eq!(neighbor(&tiles, 99, Left), None);
     }
     #[test]
     fn tiny_terminal_does_not_overlap_or_panic() {

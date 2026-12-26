@@ -4,7 +4,7 @@ mod product_map;
 mod workspace;
 use graph_lens::GraphLens;
 use interface_lens::InterfaceLens;
-use product_map::ProductMap;
+use product_map::{MapDirection, ProductMap};
 use workspace::Workspace;
 
 use crate::{
@@ -27,7 +27,7 @@ use ratatui::{
     widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap},
 };
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     error::Error,
     fs,
     io::{self, Stdout},
@@ -77,6 +77,9 @@ struct App {
     interface_lens: Option<InterfaceLens>,
     product_map: ProductMap,
     flip_inspector: bool,
+    map_tiles: RefCell<Vec<(Id, Rect)>>,
+    inspector_only: Cell<bool>,
+    lens_source: bool,
 }
 impl App {
     fn new(root: PathBuf, graph: Graph, elapsed: Duration) -> Self {
@@ -102,6 +105,9 @@ impl App {
             interface_lens: None,
             product_map,
             flip_inspector: false,
+            map_tiles: RefCell::new(Vec::new()),
+            inspector_only: Cell::new(false),
+            lens_source: false,
         }
     }
     fn left_nodes(&self) -> Vec<Id> {
@@ -202,6 +208,8 @@ impl App {
     fn switch(&mut self, view: View) {
         self.view = view;
         self.flip_inspector = false;
+        self.lens_source = false;
+        self.map_tiles.borrow_mut().clear();
         if matches!(view, View::Structure | View::Changes) {
             self.load_changes();
         }
@@ -351,6 +359,92 @@ impl App {
             Err(e) => self.status = format!("Refresh failed: {e}"),
         }
     }
+    fn move_map(&mut self, direction: MapDirection) {
+        let ids = self.left_nodes();
+        let Some(selected) = ids.get(self.left).copied() else {
+            return;
+        };
+        let target = {
+            let tiles = self.map_tiles.borrow();
+            if tiles.iter().any(|(id, _)| *id == selected) {
+                product_map::neighbor(&tiles, selected, direction)
+            } else {
+                // A rounded-away tile has no geometric position. Recover to
+                // the closest visible item in size order; n/p reaches all.
+                ids.iter()
+                    .enumerate()
+                    .filter(|(_, id)| tiles.iter().any(|(tile, _)| tile == *id))
+                    .min_by_key(|(index, _)| index.abs_diff(self.left))
+                    .map(|(_, id)| *id)
+            }
+        };
+        if let Some(index) = target.and_then(|id| ids.iter().position(|&n| n == id)) {
+            self.left = index;
+            self.reset_detail();
+        }
+    }
+    fn back(&mut self) {
+        self.flip_inspector = false;
+        match self.focus {
+            2 => {
+                self.focus = usize::from(self.detail_from_middle);
+                self.scroll = 0;
+            }
+            1 => {
+                self.focus = 0;
+                self.reset_detail();
+            }
+            _ if self.scope != 0 => self.jump(self.scope),
+            _ => {}
+        }
+    }
+    fn move_pane(&mut self, right: bool) {
+        if right {
+            if self.focus == 0 && !self.middle_nodes().is_empty() {
+                self.focus = 1;
+            } else if self.focus == 1 {
+                self.detail_from_middle = true;
+                self.focus = 2;
+            }
+        } else if self.focus > 0 {
+            self.focus = if self.focus == 2 && !self.detail_from_middle {
+                0
+            } else {
+                self.focus - 1
+            };
+        }
+        self.flip_inspector = false;
+        self.scroll = 0;
+    }
+    fn enter_selection(&mut self) {
+        self.flip_inspector = false;
+        if self.focus == 2 || self.dive() || self.selected().is_none() {
+            return;
+        }
+        if self.focus == 0 && !self.middle_nodes().is_empty() {
+            self.focus = 1;
+            self.scroll = 0;
+            return;
+        }
+        if self.focus == 1
+            && self.selected().is_some_and(|id| {
+                matches!(
+                    self.graph.nodes[id].kind,
+                    Kind::Module
+                        | Kind::EntryGroup
+                        | Kind::Entrypoint
+                        | Kind::InterfaceGroup
+                        | Kind::Interface
+                )
+            })
+        {
+            self.jump(self.selected().unwrap());
+            return;
+        }
+        self.detail_from_middle = self.focus == 1;
+        self.focus = 2;
+        self.scroll = 0;
+    }
     fn key(&mut self, key: KeyEvent) -> Action {
         if key.kind != KeyEventKind::Press {
             return Action::None;
@@ -358,6 +452,7 @@ impl App {
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
             return Action::Quit;
         }
+        self.status.clear();
         if self.search.is_none() {
             if let Some(view) = match key.code {
                 KeyCode::Char('1') => Some(View::Structure),
@@ -371,26 +466,50 @@ impl App {
                 self.switch(view);
                 return Action::None;
             }
+            if self.lens_source {
+                match key.code {
+                    KeyCode::Char('q') => return Action::Quit,
+                    KeyCode::Esc | KeyCode::Backspace | KeyCode::Char('i' | 'g') => {
+                        self.lens_source = false;
+                        self.scroll = 0;
+                    }
+                    KeyCode::Char('j') | KeyCode::Down => {
+                        self.scroll = self.scroll.saturating_add(1)
+                    }
+                    KeyCode::Char('k') | KeyCode::Up => self.scroll = self.scroll.saturating_sub(1),
+                    KeyCode::PageDown => self.scroll = self.scroll.saturating_add(5),
+                    KeyCode::PageUp => self.scroll = self.scroll.saturating_sub(5),
+                    KeyCode::Char('e') => {
+                        if let Some(id) = self.preview_target() {
+                            return Action::Editor(id);
+                        }
+                    }
+                    KeyCode::Char('r') => {
+                        self.lens_source = false;
+                        self.graph_lens = None;
+                        self.interface_lens = None;
+                        self.refresh();
+                    }
+                    _ => {}
+                }
+                return Action::None;
+            }
             if key.code == KeyCode::Char('i') {
                 self.flip_inspector = !self.flip_inspector;
                 return Action::None;
             }
-            if matches!(
-                key.code,
-                KeyCode::Char('h' | 'l' | 'g' | 'm')
-                    | KeyCode::Left
-                    | KeyCode::Right
-                    | KeyCode::Enter
-                    | KeyCode::Esc
-                    | KeyCode::Backspace
-            ) {
+            if key.code == KeyCode::Esc && self.inspector_only.get() {
                 self.flip_inspector = false;
+                return Action::None;
             }
         }
         if let Some(lens) = self.graph_lens.as_mut() {
             match key.code {
                 KeyCode::Char('q') => return Action::Quit,
-                KeyCode::Char('g') | KeyCode::Esc => self.graph_lens = None,
+                KeyCode::Char('g') | KeyCode::Esc => {
+                    self.graph_lens = None;
+                    self.flip_inspector = false;
+                }
                 KeyCode::Char('r') => {
                     self.graph_lens = None;
                     self.interface_lens = None;
@@ -400,8 +519,20 @@ impl App {
                 KeyCode::Char('l') | KeyCode::Right => lens.move_horizontal(1),
                 KeyCode::Char('j') | KeyCode::Down => lens.move_vertical(&self.graph, 1),
                 KeyCode::Char('k') | KeyCode::Up => lens.move_vertical(&self.graph, -1),
-                KeyCode::Enter => lens.enter(&self.graph),
-                KeyCode::Backspace => lens.back(),
+                KeyCode::Enter => {
+                    if lens.at_center() {
+                        self.lens_source = true;
+                    } else {
+                        lens.enter(&self.graph);
+                    }
+                    self.flip_inspector = false;
+                }
+                KeyCode::Backspace => {
+                    if !lens.back() {
+                        self.graph_lens = None;
+                    }
+                    self.flip_inspector = false;
+                }
                 KeyCode::Char('e') => {
                     if let Some(id) = lens.selected_module(&self.graph) {
                         return Action::Editor(id);
@@ -424,7 +555,8 @@ impl App {
             match key.code {
                 KeyCode::Char('q') => return Action::Quit,
                 KeyCode::Char('g') | KeyCode::Esc | KeyCode::Backspace => {
-                    self.interface_lens = None
+                    self.interface_lens = None;
+                    self.flip_inspector = false;
                 }
                 KeyCode::Char('r') => {
                     self.interface_lens = None;
@@ -434,14 +566,17 @@ impl App {
                 KeyCode::Char('l') | KeyCode::Right => lens.move_horizontal(1),
                 KeyCode::Char('j') | KeyCode::Down => lens.move_vertical(&self.graph, 1),
                 KeyCode::Char('k') | KeyCode::Up => lens.move_vertical(&self.graph, -1),
-                KeyCode::Char('e') | KeyCode::Enter => {
+                KeyCode::Enter => {
+                    if lens.selected(&self.graph).is_some() {
+                        self.lens_source = true;
+                        self.flip_inspector = false;
+                    }
+                }
+                KeyCode::Char('e') => {
                     if let Some(id) = lens.selected(&self.graph)
                         && self.graph.nodes[id].kind == Kind::InterfaceSite
                     {
-                        if key.code == KeyCode::Char('e') {
-                            return Action::Editor(id);
-                        }
-                        self.scroll = 0;
+                        return Action::Editor(id);
                     }
                 }
                 KeyCode::Char('m') => {
@@ -495,8 +630,40 @@ impl App {
             }
             return Action::None;
         }
+        if self.at_product_overview() {
+            if let Some(direction) = match key.code {
+                KeyCode::Char('h') | KeyCode::Left => Some(MapDirection::Left),
+                KeyCode::Char('l') | KeyCode::Right => Some(MapDirection::Right),
+                KeyCode::Char('k') | KeyCode::Up => Some(MapDirection::Up),
+                KeyCode::Char('j') | KeyCode::Down => Some(MapDirection::Down),
+                _ => None,
+            } {
+                self.move_map(direction);
+                return Action::None;
+            }
+            if matches!(key.code, KeyCode::Char('n' | 'p')) {
+                let len = self.left_nodes().len();
+                Self::shift(
+                    &mut self.left,
+                    len,
+                    if key.code == KeyCode::Char('n') {
+                        1
+                    } else {
+                        -1
+                    },
+                );
+                self.reset_detail();
+                return Action::None;
+            }
+        }
         match key.code {
-            KeyCode::Char('q') | KeyCode::Esc => return Action::Quit,
+            KeyCode::Char('q') => return Action::Quit,
+            KeyCode::Backspace => self.back(),
+            KeyCode::Esc => {
+                if self.focus != 0 {
+                    self.back();
+                }
+            }
             KeyCode::Tab => self.switch(match self.view {
                 View::Structure => View::Entrypoints,
                 View::Entrypoints => View::Interfaces,
@@ -533,28 +700,10 @@ impl App {
                 }
                 _ => self.scroll = self.scroll.saturating_sub(1),
             },
-            KeyCode::Char('h') | KeyCode::Left => {
-                if self.focus == 0 && self.scope != 0 {
-                    self.jump(self.scope);
-                } else {
-                    self.focus = if self.focus == 2 && !self.detail_from_middle {
-                        0
-                    } else {
-                        self.focus.saturating_sub(1)
-                    };
-                    self.scroll = 0;
-                }
-            }
-            KeyCode::Char('l') | KeyCode::Right => {
-                if !self.dive() {
-                    if self.focus == 1 {
-                        self.detail_from_middle = true;
-                    }
-                    self.focus = (self.focus + 1).min(2);
-                    self.scroll = 0;
-                }
-            }
+            KeyCode::Char('h') | KeyCode::Left => self.move_pane(false),
+            KeyCode::Char('l') | KeyCode::Right => self.move_pane(true),
             KeyCode::Char('g') => {
+                self.flip_inspector = false;
                 if let Some(lens) = self
                     .selected()
                     .and_then(|id| InterfaceLens::new(&self.graph, id))
@@ -590,29 +739,7 @@ impl App {
                 self.middle = 0;
                 self.scroll = 0;
             }
-            KeyCode::Enter => {
-                if self.dive() {
-                } else if self.focus == 1
-                    && self.selected().is_some_and(|id| {
-                        matches!(
-                            self.graph.nodes[id].kind,
-                            Kind::Module
-                                | Kind::EntryGroup
-                                | Kind::Entrypoint
-                                | Kind::InterfaceGroup
-                                | Kind::Interface
-                        )
-                    })
-                {
-                    self.jump(self.selected().unwrap());
-                } else {
-                    if self.focus != 2 {
-                        self.detail_from_middle = self.focus == 1;
-                    }
-                    self.focus = 2;
-                    self.scroll = 0;
-                }
-            }
+            KeyCode::Enter => self.enter_selection(),
             KeyCode::Char('e') => {
                 if let Some(id) = self.preview_target() {
                     return Action::Editor(id);
@@ -948,7 +1075,9 @@ impl App {
             ])
             .split(bounds);
         let in_graph = self.graph_lens.is_some() || self.interface_lens.is_some();
-        let focus_label = if self.graph_lens.is_some() {
+        let focus_label = if self.lens_source {
+            "Source evidence"
+        } else if self.graph_lens.is_some() {
             "Static imports · one hop"
         } else if self.interface_lens.is_some() {
             "Static IF evidence · EDIT=overlap · LINK=related"
@@ -1019,15 +1148,20 @@ impl App {
 
         let body = sections[1];
         let workspace = Workspace::new(body, self.flip_inspector, in_graph);
+        self.inspector_only
+            .set(workspace.main.is_none() && self.focus != 2 && !self.lens_source);
         let inspector_hint = match (workspace.main, workspace.inspector) {
             (None, Some(_)) => "i canvas",
             (Some(_), Some(_)) => "i hide details",
             _ => "i details",
         };
-        let footer = if let Some(lens) = &self.graph_lens {
+        let footer = if self.lens_source && in_graph {
+            self.draw_preview(frame, body, true);
+            "j/k scroll · Backspace/Esc back · e editor · r refresh · q quit".into()
+        } else if let Some(lens) = &self.graph_lens {
             lens.draw(frame, workspace, &self.graph, self.preview(), self.scroll);
             format!(
-                "h/l column · j/k select · Enter expand · {inspector_hint} · PgUp/Dn source · g close · q quit"
+                "hjkl/arrows move · Enter open · Backspace back · {inspector_hint} · PgUp/Dn source · q quit"
             )
         } else if let Some(lens) = &self.interface_lens {
             lens.draw(
@@ -1039,15 +1173,20 @@ impl App {
                 self.scroll,
             );
             format!(
-                "h/l column · j/k site · {inspector_hint} · PgUp/Dn source · m imports · e editor · g close · q quit"
+                "hjkl/arrows move · Enter source · Backspace back · {inspector_hint} · m imports · e editor · q quit"
             )
         } else if self.at_product_overview() {
+            let ids = self.left_nodes();
+            // Use the actual canvas geometry, or the canvas that will return
+            // when the compact inspector is closed.
+            let area = workspace.main.unwrap_or(body);
+            *self.map_tiles.borrow_mut() = self.product_map.visible_tiles(area, &ids);
             if let Some(area) = workspace.main {
                 self.product_map.draw(
                     frame,
                     area,
                     &self.graph,
-                    &self.left_nodes(),
+                    &ids,
                     self.left_id(),
                     if self.scope == 0 {
                         "Product map"
@@ -1065,11 +1204,12 @@ impl App {
                 );
             }
             format!(
-                "j/k select · l/Enter explore · h back · {inspector_hint} · / search · g graph · r refresh · q quit"
+                "hjkl/arrows move · Enter open · Backspace back · n/p all · {inspector_hint} · / search · g graph · q quit"
             )
         } else if self.focus == 2 {
             self.draw_preview(frame, body, true);
-            "j/k scroll · h back · e editor · / search · g graph · r refresh · q quit".into()
+            "j/k scroll · Backspace/Esc back · e editor · / search · g graph · r refresh · q quit"
+                .into()
         } else {
             let left_title = match self.view {
                 View::Changes => "Changed interfaces",
@@ -1118,7 +1258,7 @@ impl App {
                 }
             }
             format!(
-                "j/k select · h/l/Enter explore · {inspector_hint} · / search · g graph · d/u deps · e editor · q quit"
+                "hjkl/arrows move · Enter open · Backspace back · {inspector_hint} · / search · g graph · d/u deps · q quit"
             )
         };
         frame.render_widget(
@@ -1340,9 +1480,9 @@ mod tests {
         assert!(a.dive());
         assert_eq!(a.left_nodes(), vec![entry]);
         assert_eq!(a.middle_nodes(), vec![symbol, module]);
-        a.key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE));
+        a.key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
         assert_eq!(a.left_id(), Some(folder));
-        a.key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE));
+        a.key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
         assert_eq!(a.left_id(), Some(group));
         a.jump(entry);
         assert_eq!(a.left_id(), Some(entry));
@@ -1411,6 +1551,12 @@ mod tests {
         a.key(key('h'));
         assert_eq!(a.preview_target(), Some(caller));
         assert!(matches!(a.key(key('e')), Action::Editor(id) if id == caller));
+        a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(a.lens_source);
+        assert_eq!(a.preview_target(), Some(caller));
+        a.key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+        assert!(!a.lens_source);
+        assert_eq!(a.preview_target(), Some(caller));
         a.key(key('m'));
         assert_eq!(a.preview_target(), Some(module));
         a.key(key('g'));
@@ -1467,7 +1613,7 @@ mod tests {
         assert!(screen.contains("MCP tools  1"));
         assert!(!screen.contains("implementation_detail"));
         let key = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
-        a.key(key('l'));
+        a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(!a.at_product_overview());
         assert_eq!(a.selected(), Some(symbol));
         let screen = render(&mut t, &a);
@@ -1507,20 +1653,55 @@ mod tests {
         assert!(detail.contains("Map details"));
         assert!(!detail.contains("Product map"));
         assert_eq!(app.left_id(), Some(folder));
-        app.key(key('l'));
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(!app.flip_inspector);
         assert!(screen(&mut term, &app).contains("cande / demo / apps"));
-        app.key(key('l'));
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(app.focus, 1);
         assert!(screen(&mut term, &app).contains("implementation"));
-        app.key(key('l'));
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(app.focus, 2);
         assert!(screen(&mut term, &app).contains("Source preview"));
-        app.key(key('h'));
+        app.key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
         assert_eq!(app.focus, 1);
         app.key(key('1'));
         assert_eq!(app.scope, 0);
         assert!(app.at_product_overview());
+    }
+    #[test]
+    fn map_direction_is_not_dive_and_all_items_remain_reachable() {
+        let mut g = Graph::new("demo".into());
+        let a = g.add(Kind::Module, "alpha".into(), String::new(), None);
+        let b = g.add(Kind::Module, "beta".into(), String::new(), None);
+        let child = g.add(Kind::Module, "child".into(), String::new(), None);
+        g.link(0, a, Relation::Contains);
+        g.link(0, b, Relation::Contains);
+        g.link(a, child, Relation::Contains);
+        let mut app = App::new(PathBuf::from("."), g, Duration::ZERO);
+        let mut term = Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        term.draw(|f| app.draw(f)).unwrap();
+        assert_eq!(app.left_id(), Some(a));
+        app.key(key(KeyCode::Right));
+        assert_eq!(app.left_id(), Some(b));
+        assert_eq!(app.scope, 0);
+        app.key(key(KeyCode::Char('h')));
+        assert_eq!(app.left_id(), Some(a));
+        app.key(key(KeyCode::Enter));
+        assert_eq!(app.scope, a);
+        assert_eq!(app.left_id(), Some(child));
+        app.key(key(KeyCode::Backspace));
+        assert_eq!(app.scope, 0);
+        assert_eq!(app.left_id(), Some(a));
+        // Even if a rectangle is omitted because of rounding, size-order
+        // navigation can select it; arrows recover to a visible cell.
+        *app.map_tiles.borrow_mut() = vec![(a, Rect::new(0, 0, 1, 1))];
+        app.key(key(KeyCode::Char('n')));
+        assert_eq!(app.left_id(), Some(b));
+        app.key(key(KeyCode::Left));
+        assert_eq!(app.left_id(), Some(a));
+        assert!(matches!(app.key(key(KeyCode::Esc)), Action::None));
+        assert!(matches!(app.key(key(KeyCode::Char('q'))), Action::Quit));
     }
     #[test]
     fn navigation_search_and_render() {
@@ -1530,7 +1711,7 @@ mod tests {
         g.link(0, m, Relation::Contains);
         g.link(m, s, Relation::Contains);
         let mut a = App::new(PathBuf::from("."), g, Duration::ZERO);
-        a.key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE));
+        a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(a.selected(), Some(s));
         a.key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
         a.key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE));
