@@ -1,11 +1,12 @@
 //! Static evidence map for a single interface; does not imply runtime data flow.
+use super::workspace::{Workspace, graph_columns};
 use crate::{
     changes::ChangeLens,
     model::{Graph, Id, Kind},
 };
 use ratatui::{
     Frame,
-    layout::{Alignment, Constraint, Direction, Layout, Rect},
+    layout::{Alignment, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap},
@@ -94,107 +95,104 @@ impl InterfaceLens {
     pub(super) fn draw(
         &self,
         frame: &mut Frame,
-        area: Rect,
+        workspace: Workspace,
         graph: &Graph,
         changes: Option<&ChangeLens>,
         preview: Vec<Line<'static>>,
         scroll: u16,
     ) {
-        let sections = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
-            .split(area);
-        let columns = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([
-                Constraint::Percentage(35),
-                Constraint::Length(3),
-                Constraint::Min(12),
-                Constraint::Length(3),
-                Constraint::Percentage(35),
-            ])
-            .split(sections[0]);
-        for (side, col, title) in [(0, 0, "Usage sites"), (1, 4, "Other evidence")] {
-            let sites = self.sites(graph, side);
-            let items: Vec<_> = sites
-                .iter()
-                .map(|&id| {
-                    let node = &graph.nodes[id];
-                    let label = self.change_label(changes, id);
-                    let mut spans = Vec::new();
-                    if !label.is_empty() {
-                        spans.push(Span::styled(
-                            format!("[{label}] "),
-                            Style::default().fg(if label == "EDIT" {
-                                Color::Yellow
-                            } else {
-                                Color::Cyan
-                            }),
-                        ));
+        if let Some(area) = workspace.main {
+            let columns = graph_columns(area, self.focus);
+
+            for (side, col, title) in [(0, 0, "Usage sites"), (1, 4, "Other evidence")] {
+                if columns[col].width == 0 || columns[col].height == 0 {
+                    continue;
+                }
+                let sites = self.sites(graph, side);
+                let items: Vec<_> = sites
+                    .iter()
+                    .map(|&id| {
+                        let node = &graph.nodes[id];
+                        let label = self.change_label(changes, id);
+                        let mut spans = Vec::new();
+                        if !label.is_empty() {
+                            spans.push(Span::styled(
+                                format!("[{label}] "),
+                                Style::default().fg(if label == "EDIT" {
+                                    Color::Yellow
+                                } else {
+                                    Color::Cyan
+                                }),
+                            ));
+                        }
+                        spans.push(Span::raw(node.name.clone()));
+                        ListItem::new(Line::from(spans))
+                    })
+                    .collect();
+                let active = self.focus == side * 2;
+                let state = &mut ListState::default();
+                if active && !sites.is_empty() {
+                    state.select(Some(self.selected[side]));
+                }
+                frame.render_stateful_widget(
+                    List::new(items)
+                        .block(panel(&format!("{title} ({})", sites.len()), active))
+                        .highlight_style(Style::default().fg(Color::Black).bg(Color::Cyan))
+                        .highlight_symbol("› "),
+                    columns[col],
+                    state,
+                );
+                if !sites.is_empty() {
+                    let connector = columns[if side == 0 { 1 } else { 3 }];
+                    if connector.height > 0 && connector.width > 0 {
+                        frame.render_widget(
+                            Paragraph::new("───").style(Style::default().fg(Color::Cyan)),
+                            Rect::new(
+                                connector.x,
+                                connector.y + connector.height / 2,
+                                connector.width,
+                                1,
+                            ),
+                        );
                     }
-                    spans.push(Span::raw(node.name.clone()));
-                    ListItem::new(Line::from(spans))
-                })
-                .collect();
-            let active = self.focus == side * 2;
-            let state = &mut ListState::default();
-            if active && !sites.is_empty() {
-                state.select(Some(self.selected[side]));
-            }
-            frame.render_stateful_widget(
-                List::new(items)
-                    .block(panel(&format!("{title} ({})", sites.len()), active))
-                    .highlight_style(Style::default().fg(Color::Black).bg(Color::Cyan))
-                    .highlight_symbol("› "),
-                columns[col],
-                state,
-            );
-            if !sites.is_empty() {
-                let connector = columns[if side == 0 { 1 } else { 3 }];
-                if connector.height > 0 {
-                    frame.render_widget(
-                        Paragraph::new("───").style(Style::default().fg(Color::Cyan)),
-                        Rect::new(
-                            connector.x,
-                            connector.y + connector.height / 2,
-                            connector.width,
-                            1,
-                        ),
-                    );
                 }
             }
+            if columns[2].width > 0 && columns[2].height > 0 {
+                let anchor = &graph.nodes[self.anchor];
+                let mut center = vec![Line::styled(
+                    anchor.name.clone(),
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                )];
+                if let Some(info) = &anchor.interface {
+                    center.push(Line::raw(info.protocol.clone()));
+                    center.push(Line::raw(info.confidence.clone()));
+                }
+                if let Some(ids) = changes.and_then(|c| c.matches.get(&self.anchor)) {
+                    center.push(Line::styled(
+                        format!("{} edited site(s)", ids.len()),
+                        Style::default().fg(Color::Yellow),
+                    ));
+                }
+                frame.render_widget(
+                    Paragraph::new(center)
+                        .alignment(Alignment::Center)
+                        .wrap(Wrap { trim: true })
+                        .block(panel("Interface", self.focus == 1)),
+                    columns[2],
+                );
+            }
         }
-        let anchor = &graph.nodes[self.anchor];
-        let mut center = vec![Line::styled(
-            anchor.name.clone(),
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        )];
-        if let Some(info) = &anchor.interface {
-            center.push(Line::raw(info.protocol.clone()));
-            center.push(Line::raw(info.confidence.clone()));
+        if let Some(area) = workspace.inspector {
+            frame.render_widget(
+                Paragraph::new(preview)
+                    .block(panel("Evidence / source", false))
+                    .wrap(Wrap { trim: false })
+                    .scroll((scroll, 0)),
+                area,
+            );
         }
-        if let Some(ids) = changes.and_then(|c| c.matches.get(&self.anchor)) {
-            center.push(Line::styled(
-                format!("{} edited site(s)", ids.len()),
-                Style::default().fg(Color::Yellow),
-            ));
-        }
-        frame.render_widget(
-            Paragraph::new(center)
-                .alignment(Alignment::Center)
-                .wrap(Wrap { trim: true })
-                .block(panel("Interface", self.focus == 1)),
-            columns[2],
-        );
-        frame.render_widget(
-            Paragraph::new(preview)
-                .block(panel("Evidence / source", false))
-                .wrap(Wrap { trim: false })
-                .scroll((scroll, 0)),
-            sections[1],
-        );
     }
 }
 fn panel(title: &str, active: bool) -> Block<'_> {
@@ -244,8 +242,17 @@ mod tests {
         assert_eq!(graph.nodes[usage].location.as_ref().unwrap().line, 42);
         assert_eq!(lens.sites(&graph, 0), vec![usage]);
         let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
-        t.draw(|f| lens.draw(f, f.area(), &graph, Some(&changes), vec![], 0))
-            .unwrap();
+        t.draw(|f| {
+            lens.draw(
+                f,
+                Workspace::new(f.area(), false, true),
+                &graph,
+                Some(&changes),
+                vec![],
+                0,
+            )
+        })
+        .unwrap();
         let screen: String = t
             .backend()
             .buffer()

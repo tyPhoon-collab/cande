@@ -1,9 +1,11 @@
 mod graph_lens;
 mod interface_lens;
 mod product_map;
+mod workspace;
 use graph_lens::GraphLens;
 use interface_lens::InterfaceLens;
 use product_map::ProductMap;
+use workspace::Workspace;
 
 use crate::{
     analyzer,
@@ -74,6 +76,7 @@ struct App {
     graph_lens: Option<GraphLens>,
     interface_lens: Option<InterfaceLens>,
     product_map: ProductMap,
+    flip_inspector: bool,
 }
 impl App {
     fn new(root: PathBuf, graph: Graph, elapsed: Duration) -> Self {
@@ -98,6 +101,7 @@ impl App {
             graph_lens: None,
             interface_lens: None,
             product_map,
+            flip_inspector: false,
         }
     }
     fn left_nodes(&self) -> Vec<Id> {
@@ -197,6 +201,7 @@ impl App {
     }
     fn switch(&mut self, view: View) {
         self.view = view;
+        self.flip_inspector = false;
         if matches!(view, View::Structure | View::Changes) {
             self.load_changes();
         }
@@ -353,6 +358,35 @@ impl App {
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
             return Action::Quit;
         }
+        if self.search.is_none() {
+            if let Some(view) = match key.code {
+                KeyCode::Char('1') => Some(View::Structure),
+                KeyCode::Char('2') => Some(View::Entrypoints),
+                KeyCode::Char('3') => Some(View::Interfaces),
+                KeyCode::Char('4') => Some(View::Changes),
+                _ => None,
+            } {
+                self.graph_lens = None;
+                self.interface_lens = None;
+                self.switch(view);
+                return Action::None;
+            }
+            if key.code == KeyCode::Char('i') {
+                self.flip_inspector = !self.flip_inspector;
+                return Action::None;
+            }
+            if matches!(
+                key.code,
+                KeyCode::Char('h' | 'l' | 'g' | 'm')
+                    | KeyCode::Left
+                    | KeyCode::Right
+                    | KeyCode::Enter
+                    | KeyCode::Esc
+                    | KeyCode::Backspace
+            ) {
+                self.flip_inspector = false;
+            }
+        }
         if let Some(lens) = self.graph_lens.as_mut() {
             match key.code {
                 KeyCode::Char('q') => return Action::Quit,
@@ -463,10 +497,6 @@ impl App {
         }
         match key.code {
             KeyCode::Char('q') | KeyCode::Esc => return Action::Quit,
-            KeyCode::Char('1') => self.switch(View::Structure),
-            KeyCode::Char('2') => self.switch(View::Entrypoints),
-            KeyCode::Char('3') => self.switch(View::Interfaces),
-            KeyCode::Char('4') => self.switch(View::Changes),
             KeyCode::Tab => self.switch(match self.view {
                 View::Structure => View::Entrypoints,
                 View::Entrypoints => View::Interfaces,
@@ -880,208 +910,216 @@ impl App {
             );
         }
     }
+    fn breadcrumb(&self) -> String {
+        let mut path = Vec::new();
+        let mut scope = self.scope;
+        while scope != 0 && path.len() < 64 {
+            path.push(self.graph.nodes[scope].name.clone());
+            scope = match self.view {
+                View::Structure => self.graph.module_parent(scope),
+                View::Entrypoints => self.graph.entry_parent(scope),
+                View::Interfaces => self.graph.interface_parent(scope),
+                View::Changes => 0,
+            };
+        }
+        path.reverse();
+        path.insert(0, self.graph.nodes[0].name.clone());
+        if self.focus > 0
+            && let Some(id) = self.left_id()
+        {
+            path.push(self.graph.nodes[id].name.clone());
+        }
+        if self.focus == 2
+            && self.detail_from_middle
+            && let Some(id) = self.selected()
+        {
+            path.push(self.graph.nodes[id].name.clone());
+        }
+        format!("cande / {}", path.join(" / "))
+    }
     fn draw(&self, frame: &mut Frame) {
         let bounds = frame.area();
         let sections = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
                 Constraint::Length(3),
-                Constraint::Min(4),
+                Constraint::Min(1),
                 Constraint::Length(3),
             ])
             .split(bounds);
-        let root = &self.graph.nodes[0].name;
-        let view = if self.graph_lens.is_some() {
-            "Local import graph"
+        let in_graph = self.graph_lens.is_some() || self.interface_lens.is_some();
+        let focus_label = if self.graph_lens.is_some() {
+            "Static imports · one hop"
         } else if self.interface_lens.is_some() {
-            "Interface map"
+            "Static IF evidence · EDIT=overlap · LINK=related"
         } else if self.at_product_overview() {
-            "Treemap"
+            "Treemap · area=lines · color=edits"
+        } else if self.focus == 2 {
+            "Source evidence"
+        } else if self.focus == 1 {
+            "Explore selection"
         } else {
-            match self.view {
-                View::Structure => "Structure",
-                View::Entrypoints => "Entrypoints",
-                View::Interfaces => "Interfaces",
-                View::Changes => "Change lens",
-            }
+            "Explore"
+        };
+        let tabs = [
+            (View::Structure, "1 Map"),
+            (View::Entrypoints, "2 Entry"),
+            (View::Interfaces, "3 IF"),
+            (View::Changes, "4 Changes"),
+        ];
+        let mut nav = Vec::new();
+        for (view, label) in tabs {
+            let active = self.view == view;
+            nav.push(Span::styled(
+                format!(" {label} "),
+                if active {
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(Color::Gray)
+                },
+            ));
+            nav.push(Span::raw(" "));
+        }
+        let summary = if !self.status.is_empty() {
+            self.status.clone()
+        } else if self.view == View::Changes && !in_graph {
+            self.change_summary()
+        } else if self.at_product_overview() {
+            let name = self
+                .left_id()
+                .map_or("—", |id| self.graph.nodes[id].name.as_str());
+            format!(
+                "{name} selected · {} total lines · area=lines · color=edits · {:.0?}",
+                self.product_map.metric(self.scope).lines,
+                self.elapsed
+            )
+        } else {
+            format!(
+                "{focus_label} · {} warnings · {:.0?}",
+                self.graph.warnings.len(),
+                self.elapsed
+            )
         };
         frame.render_widget(
             Paragraph::new(vec![
                 Line::styled(
-                    format!("cande  /  {root}  /  {view}"),
+                    self.breadcrumb(),
                     Style::default()
                         .fg(Color::Cyan)
                         .add_modifier(Modifier::BOLD),
                 ),
-                if self.graph_lens.is_some() { Line::raw("Static imports only · grouped by source directory · one hop") } else if self.interface_lens.is_some() { Line::raw("Static evidence only · EDIT: hunk overlap · LINK: related evidence") } else if self.view == View::Changes { Line::from(self.change_summary()) } else if self.at_product_overview() { Line::from(format!("{} · {} lines · area=lines · color=edits · r refresh", self.graph.nodes[self.scope].name, self.product_map.metric(self.scope).lines)) } else { Line::from(format!(
-                    "{} modules · {} symbols · {} entries · {} interfaces · {} imports · {} warnings · {:.0?}",
-                    self.graph.of_kind(Kind::Module).len(),
-                    self.graph.of_kind(Kind::Symbol).len(),
-                    self.graph.of_kind(Kind::Entrypoint).len(),
-                    self.graph.of_kind(Kind::Interface).len(),
-                    self.graph
-                        .edges
-                        .iter()
-                        .filter(|e| e.relation == Relation::Imports)
-                        .count(),
-                    self.graph.warnings.len(),
-                    self.elapsed
-                )) },
-            ])
-            .block(Block::default().borders(Borders::BOTTOM)),
+                Line::from(nav),
+                Line::styled(summary, Style::default().fg(Color::Gray)),
+            ]),
             sections[0],
         );
-        if let Some(lens) = &self.graph_lens {
-            lens.draw(frame, sections[1], &self.graph, self.preview(), self.scroll);
-            frame.render_widget(
-                Paragraph::new("h/l column · j/k select · Enter expand/center · Backspace history · PgUp/PgDn source · e editor · r re-index & close · g/Esc close · q quit")
-                    .block(Block::default().borders(Borders::TOP))
-                    .wrap(Wrap { trim: true }),
-                sections[2],
-            );
-            return;
-        }
-        if let Some(lens) = &self.interface_lens {
+
+        let body = sections[1];
+        let workspace = Workspace::new(body, self.flip_inspector, in_graph);
+        let inspector_hint = match (workspace.main, workspace.inspector) {
+            (None, Some(_)) => "i canvas",
+            (Some(_), Some(_)) => "i hide details",
+            _ => "i details",
+        };
+        let footer = if let Some(lens) = &self.graph_lens {
+            lens.draw(frame, workspace, &self.graph, self.preview(), self.scroll);
+            format!(
+                "h/l column · j/k select · Enter expand · {inspector_hint} · PgUp/Dn source · g close · q quit"
+            )
+        } else if let Some(lens) = &self.interface_lens {
             lens.draw(
                 frame,
-                sections[1],
+                workspace,
                 &self.graph,
                 self.active_changes(),
                 self.preview(),
                 self.scroll,
             );
-            frame.render_widget(
-                Paragraph::new("h/l column · j/k select site · PgUp/PgDn source · m module imports · e editor · r re-index & close · g/Esc close · q quit")
-                    .block(Block::default().borders(Borders::TOP))
-                    .wrap(Wrap { trim: true }),
-                sections[2],
-            );
-            return;
-        }
-        if self.at_product_overview() {
-            let panes = Layout::default()
-                .direction(Direction::Horizontal)
-                .constraints([Constraint::Percentage(64), Constraint::Percentage(36)])
-                .split(sections[1]);
-            self.product_map.draw(
-                frame,
-                panes[0],
-                &self.graph,
-                &self.left_nodes(),
-                self.left_id(),
-                if self.scope == 0 {
-                    "Product map"
-                } else {
-                    "Module map"
-                },
-            );
-            frame.render_widget(
-                Paragraph::new(self.product_overview())
-                    .block(border("Map details", false))
-                    .wrap(Wrap { trim: false }),
-                panes[1],
-            );
-            let footer = if self.status.is_empty() {
-                "j/k select · l/Enter explore · 2 entries · 3 interfaces · 4 changes · / search · g graph · r refresh · q quit"
-            } else {
-                &self.status
-            };
-            frame.render_widget(
-                Paragraph::new(footer)
-                    .block(Block::default().borders(Borders::TOP))
-                    .wrap(Wrap { trim: true }),
-                sections[2],
-            );
-            self.draw_search(frame, bounds);
-            return;
-        }
-        let panes = if self.focus == 2 {
-            Layout::default()
-                .direction(Direction::Horizontal)
-                .constraints([
-                    Constraint::Percentage(22),
-                    Constraint::Percentage(25),
-                    Constraint::Percentage(53),
-                ])
-                .split(sections[1])
-        } else {
-            Layout::default()
-                .direction(Direction::Horizontal)
-                .constraints([
-                    Constraint::Percentage(30),
-                    Constraint::Percentage(30),
-                    Constraint::Percentage(40),
-                ])
-                .split(sections[1])
-        };
-        let left_title = if self.view == View::Changes {
-            "Changed interfaces".to_owned()
-        } else if self.view == View::Interfaces {
-            if self.scope == 0 {
-                "Interface protocols".to_owned()
-            } else {
-                self.graph.nodes[self.scope].name.clone()
-            }
-        } else if self.view == View::Entrypoints {
-            if self.scope == 0 {
-                "Entry categories".to_owned()
-            } else {
-                self.graph.nodes[self.scope].name.clone()
-            }
-        } else if self.scope == 0 {
-            "Modules".to_owned()
-        } else {
-            format!("Modules / {}", self.graph.nodes[self.scope].name)
-        };
-        self.list(
-            frame,
-            panes[0],
-            &left_title,
-            self.left_nodes(),
-            self.left,
-            self.focus == 0,
-        );
-        let title = match self.mode {
-            Mode::Overview => {
-                if self.view == View::Entrypoints {
-                    if self
-                        .left_id()
-                        .is_some_and(|id| self.graph.nodes[id].kind == Kind::EntryGroup)
-                    {
-                        "Contents"
+            format!(
+                "h/l column · j/k site · {inspector_hint} · PgUp/Dn source · m imports · e editor · g close · q quit"
+            )
+        } else if self.at_product_overview() {
+            if let Some(area) = workspace.main {
+                self.product_map.draw(
+                    frame,
+                    area,
+                    &self.graph,
+                    &self.left_nodes(),
+                    self.left_id(),
+                    if self.scope == 0 {
+                        "Product map"
                     } else {
-                        "Entry & imported modules"
-                    }
-                } else if self.view == View::Changes {
-                    "Changed evidence"
-                } else if self.view == View::Interfaces {
-                    "Interface evidence"
-                } else {
-                    "Symbols & direct imports"
+                        "Module map"
+                    },
+                );
+            }
+            if let Some(area) = workspace.inspector {
+                frame.render_widget(
+                    Paragraph::new(self.product_overview())
+                        .block(border("Map details", workspace.main.is_none()))
+                        .wrap(Wrap { trim: false }),
+                    area,
+                );
+            }
+            format!(
+                "j/k select · l/Enter explore · h back · {inspector_hint} · / search · g graph · r refresh · q quit"
+            )
+        } else if self.focus == 2 {
+            self.draw_preview(frame, body, true);
+            "j/k scroll · h back · e editor · / search · g graph · r refresh · q quit".into()
+        } else {
+            let left_title = match self.view {
+                View::Changes => "Changed interfaces",
+                View::Interfaces if self.scope == 0 => "Interface protocols",
+                View::Entrypoints if self.scope == 0 => "Entry categories",
+                View::Structure if self.scope == 0 => "Modules",
+                _ => self.graph.nodes[self.scope].name.as_str(),
+            };
+            let related_title = match self.mode {
+                Mode::DependsOn => "Depends on",
+                Mode::UsedBy => "Used by",
+                Mode::Overview => match self.view {
+                    View::Entrypoints => "Entries & imports",
+                    View::Changes => "Changed evidence",
+                    View::Interfaces => "Interface evidence",
+                    View::Structure => "Symbols & imports",
+                },
+            };
+            if self.focus == 0 {
+                if let Some(area) = workspace.main {
+                    self.list(frame, area, left_title, self.left_nodes(), self.left, true);
+                }
+                if let Some(area) = workspace.inspector {
+                    self.list(
+                        frame,
+                        area,
+                        related_title,
+                        self.middle_nodes(),
+                        self.middle,
+                        false,
+                    );
+                }
+            } else {
+                if let Some(area) = workspace.main {
+                    self.list(
+                        frame,
+                        area,
+                        related_title,
+                        self.middle_nodes(),
+                        self.middle,
+                        true,
+                    );
+                }
+                if let Some(area) = workspace.inspector {
+                    self.draw_preview(frame, area, false);
                 }
             }
-            Mode::DependsOn => "Depends on",
-            Mode::UsedBy => "Used by",
-        };
-        self.list(
-            frame,
-            panes[1],
-            title,
-            self.middle_nodes(),
-            self.middle,
-            self.focus == 1,
-        );
-        frame.render_widget(
-            Paragraph::new(self.preview())
-                .block(border("Source preview", self.focus == 2))
-                .wrap(Wrap { trim: false })
-                .scroll((self.scroll, 0)),
-            panes[2],
-        );
-        let footer = if self.status.is_empty() {
-            "h/j/k/l navigate · 1/2/3/4 views · g graph · / search · d/u dependencies · b back · e editor · r refresh · q quit"
-        } else {
-            &self.status
+            format!(
+                "j/k select · h/l/Enter explore · {inspector_hint} · / search · g graph · d/u deps · e editor · q quit"
+            )
         };
         frame.render_widget(
             Paragraph::new(footer)
@@ -1090,6 +1128,15 @@ impl App {
             sections[2],
         );
         self.draw_search(frame, bounds);
+    }
+    fn draw_preview(&self, frame: &mut Frame, area: Rect, active: bool) {
+        frame.render_widget(
+            Paragraph::new(self.preview())
+                .block(border("Source preview", active))
+                .wrap(Wrap { trim: false })
+                .scroll((self.scroll, 0)),
+            area,
+        );
     }
     fn list(
         &self,
@@ -1431,6 +1478,49 @@ mod tests {
         assert!(render(&mut t, &a).contains("Enter jump"));
         a.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert!(a.at_product_overview());
+    }
+    #[test]
+    fn compact_inspector_and_progressive_source() {
+        let mut graph = Graph::new("demo".into());
+        let folder = graph.add(Kind::Module, "apps".into(), String::new(), None);
+        let file = graph.add(Kind::Module, "desktop".into(), String::new(), None);
+        let symbol = graph.add(Kind::Symbol, "implementation".into(), String::new(), None);
+        graph.link(0, folder, Relation::Contains);
+        graph.link(folder, file, Relation::Contains);
+        graph.link(file, symbol, Relation::Contains);
+        let mut app = App::new(PathBuf::from("."), graph, Duration::ZERO);
+        let mut term = Terminal::new(ratatui::backend::TestBackend::new(60, 20)).unwrap();
+        let screen = |t: &mut Terminal<ratatui::backend::TestBackend>, a: &App| {
+            t.draw(|f| a.draw(f)).unwrap();
+            t.backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect::<String>()
+        };
+        let key = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+        assert!(screen(&mut term, &app).contains("Product map"));
+        assert!(!screen(&mut term, &app).contains("Map details"));
+        app.key(key('i'));
+        let detail = screen(&mut term, &app);
+        assert!(detail.contains("Map details"));
+        assert!(!detail.contains("Product map"));
+        assert_eq!(app.left_id(), Some(folder));
+        app.key(key('l'));
+        assert!(!app.flip_inspector);
+        assert!(screen(&mut term, &app).contains("cande / demo / apps"));
+        app.key(key('l'));
+        assert_eq!(app.focus, 1);
+        assert!(screen(&mut term, &app).contains("implementation"));
+        app.key(key('l'));
+        assert_eq!(app.focus, 2);
+        assert!(screen(&mut term, &app).contains("Source preview"));
+        app.key(key('h'));
+        assert_eq!(app.focus, 1);
+        app.key(key('1'));
+        assert_eq!(app.scope, 0);
+        assert!(app.at_product_overview());
     }
     #[test]
     fn navigation_search_and_render() {

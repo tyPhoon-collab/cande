@@ -8,7 +8,7 @@ use ratatui::{
     layout::Rect,
     style::{Color, Modifier, Style},
     text::Line,
-    widgets::{Block, Borders, Paragraph, Wrap},
+    widgets::{Block, Borders, Paragraph},
 };
 use std::collections::BTreeMap;
 
@@ -111,6 +111,19 @@ impl ProductMap {
             let active = selected == Some(id);
             let (bg, fg) = colors(metric);
             let style = Style::default().bg(bg).fg(fg);
+            // Cells too narrow for a useful label still convey area and color.
+            if tile.width < 5 || tile.height < 2 {
+                let tiny = if active { "›" } else { "" };
+                frame.render_widget(
+                    Paragraph::new(tiny).style(if active {
+                        Style::default().fg(Color::Black).bg(Color::Cyan)
+                    } else {
+                        style
+                    }),
+                    tile,
+                );
+                continue;
+            }
             let text = vec![
                 Line::styled(
                     graph.nodes[id].name.clone(),
@@ -126,7 +139,7 @@ impl ProductMap {
                     style,
                 ),
             ];
-            let mut widget = Paragraph::new(text).style(style).wrap(Wrap { trim: false });
+            let mut widget = Paragraph::new(text).style(style);
             if tile.width >= 3 && tile.height >= 3 {
                 widget = widget.block(
                     Block::default()
@@ -150,21 +163,24 @@ pub(super) fn legend() -> Line<'static> {
     use ratatui::text::Span;
     Line::from(
         [
-            (Some(0), " 0 "),
+            (Some(0), "0%"),
             (Some(1), "<1%"),
-            (Some(100), "1+%"),
-            (Some(1000), "10+"),
-            (Some(5000), "50+"),
-            (None, " ? "),
+            (Some(100), "1%+"),
+            (Some(1000), "10%+"),
+            (Some(5000), "50%+"),
+            (None, "?"),
         ]
         .into_iter()
-        .map(|(changed, label)| {
+        .flat_map(|(changed, label)| {
             let (bg, fg) = colors(Metric {
                 lines: 10000,
                 files: 1,
                 changed,
             });
-            Span::styled(label, Style::default().bg(bg).fg(fg))
+            [
+                Span::styled(label, Style::default().bg(bg).fg(fg)),
+                Span::raw(" "),
+            ]
         })
         .collect::<Vec<_>>(),
     )

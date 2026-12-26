@@ -1,7 +1,8 @@
+use super::workspace::{Workspace, graph_columns};
 use crate::model::{Graph, Id, Kind, Relation};
 use ratatui::{
     Frame,
-    layout::{Alignment, Constraint, Direction, Layout, Rect},
+    layout::{Alignment, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap},
@@ -163,73 +164,72 @@ impl GraphLens {
     pub(super) fn draw(
         &self,
         frame: &mut Frame,
-        area: Rect,
+        workspace: Workspace,
         graph: &Graph,
         preview: Vec<Line<'static>>,
         scroll: u16,
     ) {
         // One-hop projection only: never draw disconnected or transitive edges.
-        let sections = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Percentage(65), Constraint::Percentage(35)])
-            .split(area);
-        let columns = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([
-                Constraint::Percentage(35),
-                Constraint::Length(3),
-                Constraint::Min(12),
-                Constraint::Length(3),
-                Constraint::Percentage(35),
-            ])
-            .split(sections[0]);
-        self.draw_side(frame, columns[0], graph, Side::Incoming, 0);
-        self.draw_side(frame, columns[4], graph, Side::Outgoing, 2);
-        let incoming = self.neighbors(graph, Side::Incoming).len();
-        let outgoing = self.neighbors(graph, Side::Outgoing).len();
-        for (i, count) in [(1, incoming), (3, outgoing)] {
-            if count != 0 {
-                frame.render_widget(
-                    Paragraph::new("──▶")
-                        .style(Style::default().fg(Color::Cyan))
-                        .alignment(Alignment::Center),
-                    Rect::new(
-                        columns[i].x,
-                        columns[i].y + columns[i].height / 2,
-                        columns[i].width,
-                        1,
+        if let Some(area) = workspace.main {
+            let columns = graph_columns(area, self.focus);
+
+            if columns[0].width > 0 && columns[0].height > 0 {
+                self.draw_side(frame, columns[0], graph, Side::Incoming, 0);
+            }
+            if columns[4].width > 0 && columns[4].height > 0 {
+                self.draw_side(frame, columns[4], graph, Side::Outgoing, 2);
+            }
+            let incoming = self.neighbors(graph, Side::Incoming).len();
+            let outgoing = self.neighbors(graph, Side::Outgoing).len();
+            for (i, count) in [(1, incoming), (3, outgoing)] {
+                if count != 0 && columns[i].width > 0 && columns[i].height > 0 {
+                    frame.render_widget(
+                        Paragraph::new("──▶")
+                            .style(Style::default().fg(Color::Cyan))
+                            .alignment(Alignment::Center),
+                        Rect::new(
+                            columns[i].x,
+                            columns[i].y + columns[i].height / 2,
+                            columns[i].width,
+                            1,
+                        ),
+                    );
+                }
+            }
+            if columns[2].width > 0 && columns[2].height > 0 {
+                let anchor = &graph.nodes[self.anchor];
+                let mut center =
+                    vec![Line::raw(""); columns[2].height.saturating_sub(8) as usize / 2];
+                center.extend([
+                    Line::styled(
+                        anchor.name.clone(),
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD),
                     ),
+                    Line::raw(""),
+                    Line::raw(format!("{incoming} in · {outgoing} out")),
+                    Line::raw(""),
+                    Line::raw(anchor.location.as_ref().map_or("", |loc| loc.path.as_str())),
+                ]);
+                frame.render_widget(
+                    Paragraph::new(center)
+                        .alignment(Alignment::Center)
+                        .wrap(Wrap { trim: true })
+                        .block(panel("Focus", self.focus == 1)),
+                    columns[2],
                 );
             }
         }
-        let anchor = &graph.nodes[self.anchor];
-        let mut center = vec![Line::raw(""); columns[2].height.saturating_sub(8) as usize / 2];
-        center.extend([
-            Line::styled(
-                anchor.name.clone(),
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Line::raw(""),
-            Line::raw(format!("{incoming} in · {outgoing} out")),
-            Line::raw(""),
-            Line::raw(anchor.location.as_ref().map_or("", |loc| loc.path.as_str())),
-        ]);
-        frame.render_widget(
-            Paragraph::new(center)
-                .alignment(Alignment::Center)
-                .wrap(Wrap { trim: true })
-                .block(panel("Focus", self.focus == 1)),
-            columns[2],
-        );
-        frame.render_widget(
-            Paragraph::new(preview)
-                .block(panel("Evidence / source", false))
-                .wrap(Wrap { trim: false })
-                .scroll((scroll, 0)),
-            sections[1],
-        );
+        if let Some(area) = workspace.inspector {
+            frame.render_widget(
+                Paragraph::new(preview)
+                    .block(panel("Evidence / source", false))
+                    .wrap(Wrap { trim: false })
+                    .scroll((scroll, 0)),
+                area,
+            );
+        }
     }
     fn draw_side(&self, frame: &mut Frame, area: Rect, graph: &Graph, side: Side, column: usize) {
         let index = usize::from(side == Side::Outgoing);
@@ -332,7 +332,7 @@ mod tests {
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
         terminal
-            .draw(|f| lens.draw(f, f.area(), &graph, vec![], 0))
+            .draw(|f| lens.draw(f, Workspace::new(f.area(), false, true), &graph, vec![], 0))
             .unwrap();
         let screen: String = terminal
             .backend()
