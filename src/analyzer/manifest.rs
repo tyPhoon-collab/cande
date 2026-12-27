@@ -1,5 +1,6 @@
 //! Configuration-backed entry discovery. Providers emit the same candidate
 //! and evidence model; they never execute scripts or inspect generated output.
+mod android;
 use super::{EntryClass, Language};
 use crate::model::{Evidence, Graph, Id, Kind, Location, Relation, source_revision};
 use serde_json::Value as Json;
@@ -16,7 +17,7 @@ pub(super) fn is_manifest(path: &Path) -> bool {
     };
     matches!(
         name,
-        "package.json" | "Cargo.toml" | "pyproject.toml" | "tsconfig.json"
+        "package.json" | "Cargo.toml" | "pyproject.toml" | "tsconfig.json" | "AndroidManifest.xml"
     )
 }
 
@@ -81,6 +82,8 @@ struct Context<'a> {
     configs: &'a BTreeMap<PathBuf, String>,
     modules: &'a BTreeMap<PathBuf, Id>,
     graph: &'a Graph,
+    classes: &'a BTreeMap<String, Vec<Id>>,
+    namespaces: &'a BTreeMap<PathBuf, (String, usize)>,
 }
 struct Candidate {
     title: String,
@@ -521,6 +524,8 @@ pub(super) fn index(
     root: &Path,
     mut paths: Vec<PathBuf>,
     modules: &BTreeMap<PathBuf, Id>,
+    classes: &BTreeMap<String, Vec<Id>>,
+    namespaces: &BTreeMap<PathBuf, (String, usize)>,
     graph: &mut Graph,
     groups: &mut BTreeMap<EntryClass, Id>,
 ) {
@@ -540,7 +545,7 @@ pub(super) fn index(
             configs.insert(path.to_owned(), text);
         }
     }
-    let providers: &[&dyn LaunchProvider] = &[&Package, &Cargo, &Python];
+    let providers: &[&dyn LaunchProvider] = &[&Package, &Cargo, &Python, &android::Android];
     let mut candidates = Vec::new();
     // Borrow the immutable source graph while discovering, only then add nodes.
     {
@@ -548,6 +553,8 @@ pub(super) fn index(
             configs: &configs,
             modules,
             graph,
+            classes,
+            namespaces,
         };
         let mut warnings = Vec::new();
         for (path, text) in &configs {

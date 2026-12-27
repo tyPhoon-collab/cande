@@ -709,3 +709,187 @@ fun String.main() = this
     );
     assert_eq!(graph["warnings"].as_array().unwrap(), &Vec::<Value>::new());
 }
+
+#[test]
+fn android_launch_from_manifest_evidence() {
+    let root = Fixture(
+        Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("android-launch-{}", std::process::id())),
+    );
+    fs::create_dir(&root.0).unwrap();
+    write(
+        &root.0,
+        "app/build.gradle.kts",
+        r#"android {
+    namespace = "com.example.app"
+    defaultConfig { applicationId = "different.application.id" }
+}
+"#,
+    );
+    write(
+        &root.0,
+        "app/src/main/kotlin/ActualFile.kt",
+        "package com.example.app\nclass MainActivity {}\n",
+    );
+    write(
+        &root.0,
+        "other/src/main/kotlin/Other.kt",
+        "package com.example.app\nclass MainActivity {}\n",
+    );
+    write(
+        &root.0,
+        "app/src/main/kotlin/Types.kt",
+        "package com.example.app\nclass Ambiguous {}\n",
+    );
+    write(
+        &root.0,
+        "app/src/main/kotlin/Duplicate.kt",
+        "package com.example.app\nclass Ambiguous {}\n",
+    );
+    write(
+        &root.0,
+        "app/src/main/kotlin/NotClass.kt",
+        "package com.example.app\ninterface NotClass {}\n",
+    );
+    write(
+        &root.0,
+        "app/src/main/AndroidManifest.xml",
+        r#"<manifest xmlns:a="http://schemas.android.com/apk/res/android">
+  <application>
+    <!-- <activity a:name=".Commented"><intent-filter><action a:name="android.intent.action.MAIN"/><category a:name="android.intent.category.LAUNCHER"/></intent-filter></activity> -->
+    <activity a:name=".MainActivity">
+      <intent-filter>
+        <action a:name="android.intent.action.MAIN" />
+        <category a:name="android.intent.category.LAUNCHER" />
+      </intent-filter>
+    </activity>
+    <activity-alias a:name=".Alias" a:targetActivity=".MainActivity">
+      <intent-filter><action a:name="android.intent.action.MAIN"/><category a:name="android.intent.category.LAUNCHER"/></intent-filter>
+    </activity-alias>
+    <activity a:name=".Split">
+      <intent-filter><action a:name="android.intent.action.MAIN"/></intent-filter>
+      <intent-filter><category a:name="android.intent.category.LAUNCHER"/></intent-filter>
+    </activity>
+    <activity a:name=".Ambiguous">
+      <intent-filter><action a:name="android.intent.action.MAIN"/><category a:name="android.intent.category.LAUNCHER"/></intent-filter>
+    </activity>
+    <activity a:name=".Missing">
+      <intent-filter><action a:name="android.intent.action.MAIN"/><category a:name="android.intent.category.LAUNCHER"/></intent-filter>
+    </activity>
+    <activity a:name=".NotClass">
+      <intent-filter><action a:name="android.intent.action.MAIN"/><category a:name="android.intent.category.LAUNCHER"/></intent-filter>
+    </activity>
+    <activity name=".Unqualified">
+      <intent-filter><action a:name="android.intent.action.MAIN"/><category a:name="android.intent.category.LAUNCHER"/></intent-filter>
+    </activity>
+  </application>
+</manifest>"#,
+    );
+    write(
+        &root.0,
+        "legacy/src/main/Screen.kt",
+        "package old.pkg\nclass Screen {}\n",
+    );
+    write(
+        &root.0,
+        "legacy/src/main/AndroidManifest.xml",
+        r#"<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="old.pkg">
+      <application><activity android:name=".Screen"><intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter></activity></application>
+    </manifest>"#,
+    );
+    write(
+        &root.0,
+        "dynamic/build.gradle.kts",
+        "android { namespace = project.property(\"namespace\").toString() }",
+    );
+    write(
+        &root.0,
+        "dynamic/src/main/Dyn.kt",
+        "package x.y\nclass Dyn {}\n",
+    );
+    write(
+        &root.0,
+        "dynamic/src/main/AndroidManifest.xml",
+        r#"<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+      <application><activity android:name=".Dyn"><intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter></activity></application>
+    </manifest>"#,
+    );
+    write(
+        &root.0,
+        "broken/AndroidManifest.xml",
+        "<manifest><application>",
+    );
+    let g = read_graph(&root.0);
+    assert_eq!(g, read_graph(&root.0));
+    let nodes = g["nodes"].as_array().unwrap();
+    let edges = g["edges"].as_array().unwrap();
+    let entry = |name: &str| {
+        nodes.iter().find(|n| {
+            n["kind"] == "Entrypoint"
+                && n["name"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with(&format!("Android · {name} · "))
+        })
+    };
+    let targets = |name: &str| {
+        let id = &entry(name).unwrap()["id"];
+        edges
+            .iter()
+            .filter(|e| e["relation"] == "Exposes" && &e["from"] == id)
+            .map(|e| &nodes[e["to"].as_u64().unwrap() as usize])
+            .collect::<Vec<_>>()
+    };
+    for name in [".MainActivity", ".Alias"] {
+        let v = targets(name);
+        assert_eq!(v.len(), 1, "{name}: {:?}", entry(name));
+        assert_eq!(
+            v[0]["location"]["path"],
+            "app/src/main/kotlin/ActualFile.kt"
+        );
+        assert!(
+            entry(name).unwrap()["evidence"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["field"] == "android.namespace"
+                    && e["path"] == "app/build.gradle.kts"
+                    && e["line"] == 2
+                    && e["value"] == "com.example.app")
+        );
+    }
+    let evidence = entry(".MainActivity").unwrap()["evidence"]
+        .as_array()
+        .unwrap();
+    assert!(
+        evidence
+            .iter()
+            .any(|e| e["field"] == "intent-filter.action" && e["line"] == 6)
+    );
+    assert!(
+        evidence
+            .iter()
+            .any(|e| e["field"] == "intent-filter.category" && e["line"] == 7)
+    );
+    assert_eq!(
+        targets(".Screen")[0]["location"]["path"],
+        "legacy/src/main/Screen.kt"
+    );
+    for name in [".Ambiguous", ".Missing", ".NotClass", ".Dyn"] {
+        assert!(targets(name).is_empty(), "{name}");
+        assert!(
+            entry(name).unwrap()["location"]["path"]
+                .as_str()
+                .unwrap()
+                .ends_with("AndroidManifest.xml")
+        );
+    }
+    for name in [".Commented", ".Split", ".Unqualified"] {
+        assert!(entry(name).is_none());
+    }
+    assert!(g["warnings"].as_array().unwrap().iter().any(|w| {
+        w.as_str()
+            .unwrap()
+            .contains("Manifest broken/AndroidManifest.xml")
+    }));
+}

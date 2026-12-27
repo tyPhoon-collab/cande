@@ -175,11 +175,57 @@ fn kotlin_names<'a>(node: Node<'_>, source: &'a str) -> Vec<&'a str> {
     }
 }
 
-fn kotlin(root: Node<'_>, source: &str) -> Analysis {
+// Read only the direct literal assignment in a single top-level android block.
+// Do not evaluate Gradle scripts, variables, interpolation or convention plugins.
+fn android_namespace(root: Node<'_>, source: &str) -> Option<(String, usize)> {
+    let blocks: Vec<_> = root
+        .named_children(&mut root.walk())
+        .filter(|n| {
+            n.kind() == "call_expression"
+                && n.named_child(0)
+                    .is_some_and(|c| c.kind() == "identifier" && value(c, source) == "android")
+        })
+        .collect();
+    let [block] = blocks.as_slice() else {
+        return None;
+    };
+    let lambda = child(child(*block, "annotated_lambda")?, "lambda_literal")?;
+    let assignments: Vec<_> = lambda
+        .named_children(&mut lambda.walk())
+        .filter(|n| {
+            n.kind() == "assignment"
+                && n.child_by_field_name("left")
+                    .is_some_and(|l| l.kind() == "identifier" && value(l, source) == "namespace")
+        })
+        .collect();
+    let [assignment] = assignments.as_slice() else {
+        return None;
+    };
+    if value(assignment.child_by_field_name("operator")?, source) != "=" {
+        return None;
+    }
+    let rhs = assignment.child_by_field_name("right")?;
+    if rhs.kind() != "string_literal" || rhs.named_child_count() != 1 {
+        return None;
+    }
+    let literal = rhs.named_child(0)?;
+    if literal.kind() != "string_content" {
+        return None;
+    }
+    Some((
+        value(literal, source).to_owned(),
+        assignment.start_position().row + 1,
+    ))
+}
+
+fn kotlin(root: Node<'_>, source: &str, path: &Path) -> Analysis {
     let mut result = Analysis {
         syntax_error: root.has_error(),
         ..Default::default()
     };
+    if !result.syntax_error && path.file_name().is_some_and(|n| n == "build.gradle.kts") {
+        result.android_namespace = android_namespace(root, source);
+    }
     let package = child(root, "package_header")
         .and_then(|n| child(n, "qualified_identifier"))
         .map(|p| value(p, source))
@@ -236,6 +282,11 @@ fn kotlin(root: Node<'_>, source: &str) -> Analysis {
                         format!("{package}.{name}")
                     };
                     if !result.syntax_error {
+                        if detail == "class" && path.extension().is_some_and(|e| e == "kt") {
+                            result
+                                .qualified_classes
+                                .insert(result.definitions.len(), qualified.clone());
+                        }
                         result.qualified_names.push(qualified);
                     }
                     let receiver = n.child_by_field_name("name").is_some_and(|named| {
@@ -276,7 +327,7 @@ fn kotlin(root: Node<'_>, source: &str) -> Analysis {
 pub(super) fn analyze(language: Language, root: Node<'_>, source: &str, path: &Path) -> Analysis {
     match language {
         Language::Swift => swift(root, source, path),
-        Language::Kotlin => kotlin(root, source),
+        Language::Kotlin => kotlin(root, source, path),
         _ => unreachable!("native language adapter"),
     }
 }

@@ -119,6 +119,8 @@ struct Analysis {
     imports: Vec<Import>,
     syntax_error: bool,
     qualified_names: Vec<String>,
+    qualified_classes: BTreeMap<usize, String>,
+    android_namespace: Option<(String, usize)>,
     interfaces: interface::Facts,
 }
 trait LanguageAdapter {
@@ -692,6 +694,8 @@ pub fn index(root: &Path) -> Result<Graph, Box<dyn Error>> {
     let mut imports = Vec::new();
     let mut interface_facts = BTreeMap::new();
     let mut qualified = BTreeMap::<String, Vec<Id>>::new();
+    let mut classes = BTreeMap::<String, Vec<Id>>::new();
+    let mut namespaces = BTreeMap::<PathBuf, (String, usize)>::new();
     for abs in paths {
         let path = abs.strip_prefix(root)?.to_owned();
         let language = Language::from_path(&path).unwrap();
@@ -756,7 +760,10 @@ pub fn index(root: &Path) -> Result<Graph, Box<dyn Error>> {
                 ids.push(module);
             }
         }
-        for def in a.definitions {
+        if let Some(namespace) = a.android_namespace {
+            namespaces.insert(path.clone(), namespace);
+        }
+        for (index, def) in a.definitions.into_iter().enumerate() {
             let loc = Location {
                 path: label.clone(),
                 line: def.line,
@@ -768,6 +775,9 @@ pub fn index(root: &Path) -> Result<Graph, Box<dyn Error>> {
                 def.detail,
                 Some(loc.clone()),
             );
+            if let Some(name) = a.qualified_classes.get(&index) {
+                classes.entry(name.clone()).or_default().push(s);
+            }
             graph.link(module, s, Relation::Contains);
             graph.link(s, file, Relation::DefinedIn);
             if let Some(class) = def.entry {
@@ -830,7 +840,15 @@ pub fn index(root: &Path) -> Result<Graph, Box<dyn Error>> {
             }
         }
     }
-    manifest::index(root, manifests, &modules, &mut graph, &mut entry_groups);
+    manifest::index(
+        root,
+        manifests,
+        &modules,
+        &classes,
+        &namespaces,
+        &mut graph,
+        &mut entry_groups,
+    );
     interface::index(root, interface_facts, &modules, &mut graph);
     Ok(graph)
 }
