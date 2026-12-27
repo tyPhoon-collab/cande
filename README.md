@@ -30,7 +30,7 @@ cargo test
 
 ## 初期実装の範囲
 
-Rust・TypeScript／TSX・JavaScript／JSX・Python・Swift・Kotlin（.kt/.kts）の構文解析、Product/Module/File/Symbol/Entrypointノード、Contains/Imports/Exposes/DefinedInの関係、ソース位置付きJSON、TUI探索を実装しています。
+Rust・TypeScript／TSX・JavaScript／JSX・Python・Swift・Kotlin（.kt/.kts）・Dartの構文解析、Product/Module/File/Symbol/Entrypointノード、Contains/Imports/Exposes/DefinedInの関係、ソース位置付きJSON、TUI探索を実装しています。
 
 静的に検出された公開APIやmainは入口の**候補**です。Importsはローカルソースパスを解決できた構文上の依存であり、型解決・正確な呼び出し関係・実行時到達性を保証しません。未解決のimportや構文エラーはモデルに残します。ディレクトリグループは探索用の構造で、意味的な責務の断定ではありません。
 
@@ -41,6 +41,8 @@ JavaScript/TypeScript は相対ESM importと静的な相対require/import()、�
 Swiftは型・拡張・関数・プロパティ等、明示public/openの入口候補、`@main` 型と慣例の `main.swift` を抽出。importは対象モジュールのビルド構成が不明なため未解決表示。Kotlinは型・関数・プロパティ等とトップレベルpublic/既定public、`fun main` の起動候補を抽出。完全修飾名で一意に一致するトップレベル宣言への明示importのみ静的リンク（別名importも対応、ワイルドカードや曖昧な宣言は未解決）。SwiftPM/Xcode/Gradleのターゲット全体、型や実行時到達性の解決は未対応です。
 
 確認用サンプル: `cargo run -- examples/polyglot --entries`（Python CLI / JS・JSX）。
+
+Dart は Tree-sitter のタグクエリで型・関数・メソッド・変数などを抽出し、公開トップレベル宣言と main を入口候補として扱います。相対URI、明示的で一意なローカル pubspec.yaml の package 名に基づく package URI、export/part のリテラル参照のみを静的に解決します。条件付きURI、外部パッケージ、曖昧なパッケージ名は未解決。Flutter は明示 SDK import と main 内の直接 runApp 呼び出しを構文候補とし、ルート引数・明示 child 引数にある一意なローカルクラス候補へ辿れます。実際のWidgetツリー・画面遷移・型解決・実行時到達性は未対応で、SDKやpub getの実行は不要です。
 
 ## 設定からの起動点
 
@@ -60,7 +62,7 @@ TypeScript は同じディレクトリの tsconfig.json の明示 rootDir/outDir
 
 ## ソースプレビュー
 
-Tree-sitterのハイライトクエリでRust、TypeScript/TSX、JavaScript/JSX、Python、Swift、Kotlinを配色します。選択したソース範囲は左端の目印と行番号で強調し、前後3行の文脈も表示します。解析時のソースリビジョンで鮮度を確認し、ハイライト結果は現在のファイル単位でキャッシュします。非対応言語はプレーン表示。
+Tree-sitterのハイライトクエリでRust、TypeScript/TSX、JavaScript/JSX、Python、Swift、Kotlin、Dartを配色します。選択したソース範囲は左端の目印と行番号で強調し、前後3行の文脈も表示します。解析時のソースリビジョンで鮮度を確認し、ハイライト結果は現在のファイル単位でキャッシュします。非対応言語はプレーン表示。
 
 ## Local import graph（試作）
 

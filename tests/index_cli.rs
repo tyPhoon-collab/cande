@@ -893,3 +893,142 @@ fn android_launch_from_manifest_evidence() {
             .contains("Manifest broken/AndroidManifest.xml")
     }));
 }
+
+#[test]
+fn dart_flutter_structure_and_launch() {
+    let root = Fixture(
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("dart-{}", std::process::id())),
+    );
+    fs::create_dir(&root.0).unwrap();
+    write(
+        &root.0,
+        "app/pubspec.yaml",
+        "# explicit top-level package\nname: sample_app\ndependencies:\n  flutter:\n    sdk: flutter\n",
+    );
+    write(
+        &root.0,
+        "app/lib/main.dart",
+        r#"import 'package:flutter/material.dart';
+import 'package:sample_app/widget.dart' as local;
+import 'helpers.dart';
+import 'package:unresolved/unknown.dart';
+export 'helpers.dart';
+part 'extra.dart';
+
+void main() {
+  runApp(Wrapper(child: const _App()));
+}
+
+class _App extends StatelessWidget {
+  const _App();
+  Widget build(BuildContext context) => const local.Screen();
+}
+"#,
+    );
+    write(&root.0, "app/lib/widget.dart", "class Screen {}\n");
+    write(&root.0, "app/lib/helpers.dart", "int helper() => 1;\n");
+    write(
+        &root.0,
+        "app/lib/extra.dart",
+        "part of 'main.dart';\nfinal value = 1;\n",
+    );
+    write(
+        &root.0,
+        "app/lib/other.dart",
+        r#"import 'package:flutter/widgets.dart' as fw;
+import 'package:sample_app/widget.dart' as local;
+void main() => fw.runApp(local.Screen());
+"#,
+    );
+    write(
+        &root.0,
+        "app/lib/shadow.dart",
+        r#"import 'package:flutter/material.dart';
+void runApp(Object fake) {}
+void main() => runApp(Object());
+"#,
+    );
+    write(
+        &root.0,
+        "app/lib/nonflutter.dart",
+        "void main() => runApp(Object());\n",
+    );
+    write(
+        &root.0,
+        "app/lib/conditional.dart",
+        "import 'helpers.dart' if (dart.library.io) 'widget.dart';\n",
+    );
+    write(&root.0, "dup1/pubspec.yaml", "name: duplicated\n");
+    write(&root.0, "dup2/pubspec.yaml", "name: duplicated\n");
+    write(&root.0, "dup1/lib/other.dart", "class A {}\n");
+    write(&root.0, "dup2/lib/other.dart", "class A {}\n");
+    write(
+        &root.0,
+        "app/lib/duplicate.dart",
+        "import 'package:duplicated/other.dart';\n",
+    );
+    write(&root.0, "danger/pubspec.yaml", "name: bad\nname: bad\n");
+    write(&root.0, "danger/lib/file.dart", "class Bad {}\n");
+    write(
+        &root.0,
+        "app/lib/bad.dart",
+        "import 'package:bad/file.dart';\n",
+    );
+    let graph = read_graph(&root.0);
+    assert_eq!(graph, read_graph(&root.0));
+    let nodes = graph["nodes"].as_array().unwrap();
+    let edges = graph["edges"].as_array().unwrap();
+    let module = |path: &str| {
+        nodes
+            .iter()
+            .find(|n| n["kind"] == "Module" && n["location"]["path"] == path)
+            .unwrap()
+    };
+    let imported = |from: &str, to: &str| {
+        edges.iter().any(|e| {
+            e["relation"] == "Imports"
+                && e["from"] == module(from)["id"]
+                && e["to"] == module(to)["id"]
+        })
+    };
+    assert!(imported("app/lib/main.dart", "app/lib/widget.dart"));
+    assert!(imported("app/lib/main.dart", "app/lib/helpers.dart"));
+    assert!(imported("app/lib/main.dart", "app/lib/extra.dart"));
+    assert!(!imported(
+        "app/lib/conditional.dart",
+        "app/lib/helpers.dart"
+    ));
+    for path in ["dup1/lib/other.dart", "dup2/lib/other.dart"] {
+        assert!(!imported("app/lib/duplicate.dart", path));
+    }
+    assert!(!imported("app/lib/bad.dart", "danger/lib/file.dart"));
+    let flutter = |path: &str| {
+        nodes.iter().find(|n| {
+            n["kind"] == "Entrypoint"
+                && n["name"].as_str().unwrap().starts_with("Flutter ·")
+                && n["location"]["path"] == path
+        })
+    };
+    for (path, symbol, target_path) in [
+        ("app/lib/main.dart", "_App", "app/lib/main.dart"),
+        ("app/lib/other.dart", "Screen", "app/lib/widget.dart"),
+    ] {
+        let entry = flutter(path).unwrap_or_else(|| panic!("missing Flutter entry: {path}"));
+        assert!(
+            entry["evidence"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["field"] == "runApp argument (syntax)")
+        );
+        assert!(edges.iter().any(|e| e["from"] == entry["id"]
+            && e["relation"] == "Exposes"
+            && nodes[e["to"].as_u64().unwrap() as usize]["name"] == symbol
+            && nodes[e["to"].as_u64().unwrap() as usize]["location"]["path"] == target_path));
+    }
+    assert!(flutter("app/lib/shadow.dart").is_none());
+    assert!(flutter("app/lib/nonflutter.dart").is_none());
+    assert!(nodes.iter().any(|n| n["kind"] == "Symbol"
+        && n["name"] == "build"
+        && n["location"]["path"] == "app/lib/main.dart"));
+}

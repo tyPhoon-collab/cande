@@ -1,3 +1,4 @@
+mod dart;
 mod interface;
 mod manifest;
 mod native_languages;
@@ -21,6 +22,7 @@ pub(crate) enum Language {
     Python,
     Swift,
     Kotlin,
+    Dart,
 }
 impl Language {
     pub(crate) fn name(self) -> &'static str {
@@ -31,6 +33,7 @@ impl Language {
             Self::Python => "Python",
             Self::Swift => "Swift",
             Self::Kotlin => "Kotlin",
+            Self::Dart => "Dart",
         }
     }
     fn is_ecma(self) -> bool {
@@ -45,6 +48,7 @@ impl Language {
             "py" => Some(Self::Python),
             "swift" => Some(Self::Swift),
             "kt" | "kts" => Some(Self::Kotlin),
+            "dart" => Some(Self::Dart),
             _ => None,
         }
     }
@@ -108,6 +112,7 @@ enum Import {
     Mod(String),
     Relative(String),
     Kotlin(String),
+    Dart(String),
     Python {
         module: String,
         member: Option<String>,
@@ -121,6 +126,7 @@ struct Analysis {
     qualified_names: Vec<String>,
     qualified_classes: BTreeMap<usize, String>,
     android_namespace: Option<(String, usize)>,
+    dart: dart::Facts,
     interfaces: interface::Facts,
 }
 trait LanguageAdapter {
@@ -302,6 +308,7 @@ impl LanguageAdapter for TreeSitterAdapter {
             Language::Python => tree_sitter_python::LANGUAGE.into(),
             Language::Swift => tree_sitter_swift::LANGUAGE.into(),
             Language::Kotlin => tree_sitter_kotlin_ng::LANGUAGE.into(),
+            Language::Dart => tree_sitter_dart::LANGUAGE.into(),
         };
         parser.set_language(&grammar)?;
         let tree = parser
@@ -313,6 +320,9 @@ impl LanguageAdapter for TreeSitterAdapter {
         };
         if self.0 == Language::Python {
             return Ok(python::analyze(tree.root_node(), source, path));
+        }
+        if self.0 == Language::Dart {
+            return Ok(dart::analyze(tree.root_node(), source)?);
         }
         if matches!(self.0, Language::Swift | Language::Kotlin) {
             return Ok(native_languages::analyze(
@@ -558,7 +568,7 @@ fn resolve(
         }
     };
     match import {
-        Import::Unresolved(_) | Import::Kotlin(_) => None,
+        Import::Unresolved(_) | Import::Kotlin(_) | Import::Dart(_) => None,
         Import::Relative(s) => {
             let base = normalize(&path.parent().unwrap_or(Path::new("")).join(s));
             if Language::from_path(&base).is_some_and(Language::is_ecma)
@@ -658,6 +668,8 @@ pub fn index(root: &Path) -> Result<Graph, Box<dyn Error>> {
                         | "dist"
                         | "build"
                         | ".cande-cache"
+                        | ".dart_tool"
+                        | ".pub-cache"
                         | ".venv"
                         | "venv"
                         | "__pycache__"
@@ -670,6 +682,7 @@ pub fn index(root: &Path) -> Result<Graph, Box<dyn Error>> {
         });
     let mut paths = Vec::new();
     let mut manifests = Vec::new();
+    let mut pubspecs = Vec::new();
     for entry in builder.build() {
         match entry {
             Ok(e)
@@ -684,6 +697,12 @@ pub fn index(root: &Path) -> Result<Graph, Box<dyn Error>> {
             {
                 manifests.push(e.into_path())
             }
+            Ok(e)
+                if e.file_type().is_some_and(|f| f.is_file())
+                    && e.file_name() == "pubspec.yaml" =>
+            {
+                pubspecs.push(e.into_path())
+            }
             Err(e) => graph.warnings.push(e.to_string()),
             _ => {}
         }
@@ -693,6 +712,7 @@ pub fn index(root: &Path) -> Result<Graph, Box<dyn Error>> {
     let mut groups = BTreeMap::new();
     let mut imports = Vec::new();
     let mut interface_facts = BTreeMap::new();
+    let mut dart_facts = BTreeMap::new();
     let mut qualified = BTreeMap::<String, Vec<Id>>::new();
     let mut classes = BTreeMap::<String, Vec<Id>>::new();
     let mut namespaces = BTreeMap::<PathBuf, (String, usize)>::new();
@@ -754,6 +774,9 @@ pub fn index(root: &Path) -> Result<Graph, Box<dyn Error>> {
             graph.warnings.push(format!("Partial syntax tree: {label}"));
         }
         interface_facts.insert(path.clone(), a.interfaces);
+        if language == Language::Dart {
+            dart_facts.insert(path.clone(), a.dart);
+        }
         for name in a.qualified_names {
             let ids = qualified.entry(name).or_default();
             if !ids.contains(&module) {
@@ -818,9 +841,11 @@ pub fn index(root: &Path) -> Result<Graph, Box<dyn Error>> {
         }
         imports.push((path, module, a.imports));
     }
+    let dart_packages = dart::packages(root, pubspecs, &mut graph);
     for (path, from, items) in imports {
         for item in items {
             let target = match &item {
+                Import::Dart(uri) => dart::resolve(&path, uri, &dart_packages, &modules),
                 Import::Kotlin(name) => qualified
                     .get(name)
                     .filter(|ids| ids.len() == 1)
@@ -850,6 +875,13 @@ pub fn index(root: &Path) -> Result<Graph, Box<dyn Error>> {
         &mut entry_groups,
     );
     interface::index(root, interface_facts, &modules, &mut graph);
+    dart::index(
+        dart_facts,
+        &dart_packages,
+        &modules,
+        &mut graph,
+        &entry_groups,
+    );
     Ok(graph)
 }
 #[cfg(test)]

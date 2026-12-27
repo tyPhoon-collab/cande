@@ -97,6 +97,11 @@ fn config(lang: Language) -> Result<HighlightConfiguration, String> {
             tree_sitter_python::HIGHLIGHTS_QUERY.into(),
             "",
         ),
+        Language::Dart => (
+            tree_sitter_dart::LANGUAGE.into(),
+            tree_sitter_dart::HIGHLIGHTS_QUERY.into(),
+            tree_sitter_dart::LOCALS_QUERY,
+        ),
         Language::Swift => (
             tree_sitter_swift::LANGUAGE.into(),
             tree_sitter_swift::HIGHLIGHTS_QUERY.into(),
@@ -342,6 +347,12 @@ mod tests {
                 Language::Rust,
                 "fn hello() { let text = \"日本語\"; }\n",
                 "fn",
+                Color::LightMagenta,
+            ),
+            (
+                Language::Dart,
+                "void main() { final text = \"日本語\"; }\n",
+                "final",
                 Color::LightMagenta,
             ),
             (
