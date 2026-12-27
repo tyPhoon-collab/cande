@@ -1,5 +1,6 @@
 mod interface;
 mod manifest;
+mod native_languages;
 mod python;
 
 use crate::model::{Graph, Id, Kind, Location, Relation, source_revision};
@@ -18,6 +19,8 @@ pub(crate) enum Language {
     Tsx,
     JavaScript,
     Python,
+    Swift,
+    Kotlin,
 }
 impl Language {
     pub(crate) fn name(self) -> &'static str {
@@ -26,6 +29,8 @@ impl Language {
             Self::TypeScript | Self::Tsx => "TypeScript",
             Self::JavaScript => "JavaScript",
             Self::Python => "Python",
+            Self::Swift => "Swift",
+            Self::Kotlin => "Kotlin",
         }
     }
     fn is_ecma(self) -> bool {
@@ -38,6 +43,8 @@ impl Language {
             "tsx" => Some(Self::Tsx),
             "js" | "jsx" | "mjs" | "cjs" => Some(Self::JavaScript),
             "py" => Some(Self::Python),
+            "swift" => Some(Self::Swift),
+            "kt" | "kts" => Some(Self::Kotlin),
             _ => None,
         }
     }
@@ -100,6 +107,7 @@ enum Import {
     Use(String),
     Mod(String),
     Relative(String),
+    Kotlin(String),
     Python {
         module: String,
         member: Option<String>,
@@ -110,6 +118,7 @@ struct Analysis {
     definitions: Vec<Definition>,
     imports: Vec<Import>,
     syntax_error: bool,
+    qualified_names: Vec<String>,
     interfaces: interface::Facts,
 }
 trait LanguageAdapter {
@@ -289,6 +298,8 @@ impl LanguageAdapter for TreeSitterAdapter {
             Language::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
             Language::JavaScript => tree_sitter_javascript::LANGUAGE.into(),
             Language::Python => tree_sitter_python::LANGUAGE.into(),
+            Language::Swift => tree_sitter_swift::LANGUAGE.into(),
+            Language::Kotlin => tree_sitter_kotlin_ng::LANGUAGE.into(),
         };
         parser.set_language(&grammar)?;
         let tree = parser
@@ -300,6 +311,14 @@ impl LanguageAdapter for TreeSitterAdapter {
         };
         if self.0 == Language::Python {
             return Ok(python::analyze(tree.root_node(), source, path));
+        }
+        if matches!(self.0, Language::Swift | Language::Kotlin) {
+            return Ok(native_languages::analyze(
+                self.0,
+                tree.root_node(),
+                source,
+                path,
+            ));
         }
         let exported = if self.0.is_ecma() {
             ecma_exports(tree.root_node(), source)
@@ -537,7 +556,7 @@ fn resolve(
         }
     };
     match import {
-        Import::Unresolved(_) => None,
+        Import::Unresolved(_) | Import::Kotlin(_) => None,
         Import::Relative(s) => {
             let base = normalize(&path.parent().unwrap_or(Path::new("")).join(s));
             if Language::from_path(&base).is_some_and(Language::is_ecma)
@@ -672,6 +691,7 @@ pub fn index(root: &Path) -> Result<Graph, Box<dyn Error>> {
     let mut groups = BTreeMap::new();
     let mut imports = Vec::new();
     let mut interface_facts = BTreeMap::new();
+    let mut qualified = BTreeMap::<String, Vec<Id>>::new();
     for abs in paths {
         let path = abs.strip_prefix(root)?.to_owned();
         let language = Language::from_path(&path).unwrap();
@@ -730,6 +750,12 @@ pub fn index(root: &Path) -> Result<Graph, Box<dyn Error>> {
             graph.warnings.push(format!("Partial syntax tree: {label}"));
         }
         interface_facts.insert(path.clone(), a.interfaces);
+        for name in a.qualified_names {
+            let ids = qualified.entry(name).or_default();
+            if !ids.contains(&module) {
+                ids.push(module);
+            }
+        }
         for def in a.definitions {
             let loc = Location {
                 path: label.clone(),
@@ -784,7 +810,14 @@ pub fn index(root: &Path) -> Result<Graph, Box<dyn Error>> {
     }
     for (path, from, items) in imports {
         for item in items {
-            if let Some(to) = resolve(root, &path, &item, &modules, &graph) {
+            let target = match &item {
+                Import::Kotlin(name) => qualified
+                    .get(name)
+                    .filter(|ids| ids.len() == 1)
+                    .and_then(|ids| ids.first().copied()),
+                _ => resolve(root, &path, &item, &modules, &graph),
+            };
+            if let Some(to) = target {
                 graph.link(from, to, Relation::Imports);
             } else {
                 graph.nodes[from].detail.push_str(&format!(

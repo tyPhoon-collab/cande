@@ -541,3 +541,171 @@ impl Server {
             .any(|n| n["name"] == "not_tool" || n["name"].as_str().unwrap().contains("not-ipc"))
     );
 }
+
+#[test]
+fn swift_kotlin_and_existing_languages_coexist() {
+    let root = Fixture(
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("native-mixed-{}", std::process::id())),
+    );
+    fs::create_dir(&root.0).unwrap();
+    write(
+        &root.0,
+        "ios/App.swift",
+        r#"import Foundation
+@main
+struct Application {
+    static func main() {}
+    private var count = 1
+    public func run() {}
+}
+public class Service {
+    public var value: Int = 0
+    private func helper() {}
+}
+protocol Routable {
+    func route()
+}
+public typealias Alias = Service
+private func hidden() {}
+public func exported() { let local = 2 }
+"#,
+    );
+    write(&root.0, "cli/main.swift", "print(\"hello\")\n");
+    write(
+        &root.0,
+        "android/App.kt",
+        r#"package demo.app
+import demo.core.Service
+import demo.core.unique as alias
+import demo.core.Ambiguous
+import demo.core.*
+fun main() {
+    val local = 1
+}
+class Screen {
+    fun run() {}
+    private val count = 1
+}
+interface Routable {
+    fun route()
+}
+object Router {
+    fun route() {}
+}
+typealias Alias = Screen
+internal fun hidden() {}
+private val secret = 3
+val top = 4
+fun String.ext() = this
+fun String.main() = this
+"#,
+    );
+    write(
+        &root.0,
+        "android/Service.kt",
+        "package demo.core\nclass Service\n",
+    );
+    write(
+        &root.0,
+        "android/Unique.kt",
+        "package demo.core\nfun unique() {}\n",
+    );
+    write(
+        &root.0,
+        "android/Duplicate.kt",
+        "package demo.core\nclass Ambiguous\n",
+    );
+    write(
+        &root.0,
+        "android/Other.kt",
+        "package demo.core\nclass Ambiguous\n",
+    );
+    write(&root.0, "scripts/build.gradle.kts", "val version = 1\n");
+    write(&root.0, "web/index.ts", "export function run() {}\n");
+    write(&root.0, "python/tool.py", "def run():\n    pass\n");
+    let graph = read_graph(&root.0);
+    assert_eq!(graph, read_graph(&root.0));
+    let nodes = graph["nodes"].as_array().unwrap();
+    let edges = graph["edges"].as_array().unwrap();
+    let node = |kind: &str, name: &str, path: &str| {
+        nodes
+            .iter()
+            .any(|n| n["kind"] == kind && n["name"] == name && n["location"]["path"] == path)
+    };
+    for (name, file) in [
+        ("Application", "ios/App.swift"),
+        ("Service", "ios/App.swift"),
+        ("run", "ios/App.swift"),
+        ("count", "ios/App.swift"),
+        ("Alias", "ios/App.swift"),
+        ("route", "ios/App.swift"),
+        ("main", "android/App.kt"),
+        ("Screen", "android/App.kt"),
+        ("Routable", "android/App.kt"),
+        ("Router", "android/App.kt"),
+        ("Alias", "android/App.kt"),
+        ("top", "android/App.kt"),
+        ("version", "scripts/build.gradle.kts"),
+        ("run", "web/index.ts"),
+        ("run", "python/tool.py"),
+    ] {
+        assert!(node("Symbol", name, file), "missing {name} in {file}");
+    }
+    assert!(!node("Symbol", "local", "ios/App.swift"));
+    assert!(!node("Symbol", "local", "android/App.kt"));
+    let launch = nodes
+        .iter()
+        .find(|n| n["kind"] == "EntryGroup" && n["name"] == "1 Launch")
+        .unwrap()["id"]
+        .clone();
+    let candidates: Vec<_> = edges
+        .iter()
+        .filter(|e| e["relation"] == "Contains" && e["from"] == launch)
+        .filter_map(|e| nodes.iter().find(|n| n["id"] == e["to"]))
+        .map(|n| n["name"].as_str().unwrap())
+        .collect();
+    assert!(candidates.contains(&"Application · ios/App.swift"));
+    assert!(candidates.contains(&"main.swift · cli/main.swift"));
+    assert!(candidates.contains(&"main · android/App.kt"));
+    assert_eq!(
+        candidates
+            .iter()
+            .filter(|name| **name == "main · android/App.kt")
+            .count(),
+        1
+    );
+    assert!(!nodes.iter().any(|n| {
+        n["kind"] == "Entrypoint"
+            && n["name"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("hidden ·") || s.starts_with("secret ·"))
+    }));
+    let module = |path: &str| {
+        nodes
+            .iter()
+            .find(|n| n["kind"] == "Module" && n["location"]["path"] == path)
+            .unwrap()
+    };
+    let app = module("android/App.kt");
+    let service = module("android/Service.kt");
+    let other = module("android/Other.kt");
+    let unique = module("android/Unique.kt");
+    let duplicate = module("android/Duplicate.kt");
+    let imports: Vec<_> = edges
+        .iter()
+        .filter(|e| e["relation"] == "Imports" && e["from"] == app["id"])
+        .collect();
+    assert!(imports.iter().any(|e| e["to"] == service["id"]));
+    assert!(imports.iter().any(|e| e["to"] == unique["id"]));
+    assert!(!imports.iter().any(|e| e["to"] == duplicate["id"]));
+    assert!(!imports.iter().any(|e| e["to"] == other["id"]));
+    assert!(app["detail"].as_str().unwrap().contains("Ambiguous"));
+    assert!(app["detail"].as_str().unwrap().contains("demo.core.*"));
+    assert!(
+        module("ios/App.swift")["detail"]
+            .as_str()
+            .unwrap()
+            .contains("import Foundation")
+    );
+    assert_eq!(graph["warnings"].as_array().unwrap(), &Vec::<Value>::new());
+}

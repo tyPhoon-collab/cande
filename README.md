@@ -30,13 +30,15 @@ cargo test
 
 ## 初期実装の範囲
 
-Rust・TypeScript／TSX・JavaScript／JSX・Pythonの構文解析、Product/Module/File/Symbol/Entrypointノード、Contains/Imports/Exposes/DefinedInの関係、ソース位置付きJSON、TUI探索を実装しています。
+Rust・TypeScript／TSX・JavaScript／JSX・Python・Swift・Kotlin（.kt/.kts）の構文解析、Product/Module/File/Symbol/Entrypointノード、Contains/Imports/Exposes/DefinedInの関係、ソース位置付きJSON、TUI探索を実装しています。
 
 静的に検出された公開APIやmainは入口の**候補**です。Importsはローカルソースパスを解決できた構文上の依存であり、型解決・正確な呼び出し関係・実行時到達性を保証しません。未解決のimportや構文エラーはモデルに残します。ディレクトリグループは探索用の構造で、意味的な責務の断定ではありません。
 
 LSP/SCIPによる意味解析、Git差分の増分インデックス、実リポジトリでの大規模性能検証は今後の課題です。現時点の鮮度更新は手動の完全再解析です。プレビュー時にソースの変更を検出した場合は、古い行番号で表示・移動せず更新を促します。実装とは別に企画・詳細仕様は `docs/PRD.md` と `docs/MVP.md` を参照してください。
 
 JavaScript/TypeScript は相対ESM importと静的な相対require/import()、宣言・単純なexportを解析します。Python は関数・クラス・モジュール代入、非アンダースコアのトップレベル公開候補、__main__ ガード／__main__.py、絶対・相対importのローカル候補（プロジェクトルート／src）を扱います。Pythonの__all__、実行時sys.path、動的import、JSのバンドラ別alias、CommonJSの複雑な再exportは解決しません。曖昧な解決は推測しません。
+
+Swiftは型・拡張・関数・プロパティ等、明示public/openの入口候補、`@main` 型と慣例の `main.swift` を抽出。importは対象モジュールのビルド構成が不明なため未解決表示。Kotlinは型・関数・プロパティ等とトップレベルpublic/既定public、`fun main` の起動候補を抽出。完全修飾名で一意に一致するトップレベル宣言への明示importのみ静的リンク（別名importも対応、ワイルドカードや曖昧な宣言は未解決）。SwiftPM/Xcode/Gradleのターゲット、Android Manifest、型・可視性や実行時到達性の解決は未対応です。
 
 確認用サンプル: `cargo run -- examples/polyglot --entries`（Python CLI / JS・JSX）。
 
@@ -58,7 +60,7 @@ TypeScript は同じディレクトリの tsconfig.json の明示 rootDir/outDir
 
 ## ソースプレビュー
 
-Tree-sitterのハイライトクエリでRust、TypeScript/TSX、JavaScript/JSX、Pythonを配色します。選択したソース範囲は左端の目印と行番号で強調し、前後3行の文脈も表示します。解析時のソースリビジョンで鮮度を確認し、ハイライト結果は現在のファイル単位でキャッシュします。非対応言語はプレーン表示。
+Tree-sitterのハイライトクエリでRust、TypeScript/TSX、JavaScript/JSX、Python、Swift、Kotlinを配色します。選択したソース範囲は左端の目印と行番号で強調し、前後3行の文脈も表示します。解析時のソースリビジョンで鮮度を確認し、ハイライト結果は現在のファイル単位でキャッシュします。非対応言語はプレーン表示。
 
 ## Local import graph（試作）
 

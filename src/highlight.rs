@@ -64,6 +64,27 @@ fn style(name: &str) -> Style {
         s
     }
 }
+const KOTLIN_HIGHLIGHTS: &str = r#"; Kotlin-ng does not export a highlight query. Keep this minimal and
+; exercise it against the pinned grammar in the lossless display tests.
+[
+ "class" "interface" "object" "fun" "val" "var" "typealias"
+ "package" "import" "public" "private" "internal" "protected"
+ "open" "abstract" "data" "sealed" "override" "suspend" "companion"
+ "constructor" "init" "return" "if" "else" "when" "for" "while"
+ "try" "catch" "finally" "throw" "in" "is" "as"
+] @keyword
+[(line_comment) (block_comment)] @comment
+[(string_literal) (multiline_string_literal) (character_literal)] @string
+[(number_literal) (float_literal)] @number
+(annotation) @attribute
+(function_declaration name: (identifier) @function)
+(class_declaration name: (identifier) @type)
+(object_declaration name: (identifier) @type)
+(type_alias type: (identifier) @type)
+(user_type (identifier) @type)
+(variable_declaration (identifier) @property)
+"#;
+
 fn config(lang: Language) -> Result<HighlightConfiguration, String> {
     let (grammar, queries, locals): (tree_sitter::Language, String, &str) = match lang {
         Language::Rust => (
@@ -74,6 +95,16 @@ fn config(lang: Language) -> Result<HighlightConfiguration, String> {
         Language::Python => (
             tree_sitter_python::LANGUAGE.into(),
             tree_sitter_python::HIGHLIGHTS_QUERY.into(),
+            "",
+        ),
+        Language::Swift => (
+            tree_sitter_swift::LANGUAGE.into(),
+            tree_sitter_swift::HIGHLIGHTS_QUERY.into(),
+            "",
+        ),
+        Language::Kotlin => (
+            tree_sitter_kotlin_ng::LANGUAGE.into(),
+            KOTLIN_HIGHLIGHTS.into(),
             "",
         ),
         Language::JavaScript => (
@@ -311,6 +342,18 @@ mod tests {
                 Language::Rust,
                 "fn hello() { let text = \"日本語\"; }\n",
                 "fn",
+                Color::LightMagenta,
+            ),
+            (
+                Language::Swift,
+                "func hi() { let text = \"日本語\" }\n",
+                "let",
+                Color::LightMagenta,
+            ),
+            (
+                Language::Kotlin,
+                "fun hi() { val text = \"日本語\" }\n",
+                "fun",
                 Color::LightMagenta,
             ),
             (
