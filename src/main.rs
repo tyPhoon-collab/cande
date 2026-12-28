@@ -1,6 +1,7 @@
 mod analyzer;
 mod changes;
 mod highlight;
+mod language;
 mod model;
 mod tui;
 
@@ -26,7 +27,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             local_graph = true;
         } else if arg == "--help" || arg == "-h" {
             println!(
-                "Usage: cande [PATH] [--json | --entries | --interfaces | --changes | --graph]\nBrowse Rust / TypeScript / JavaScript / Python structure without modifying source files."
+                "Usage: cande [PATH] [--json | --entries | --interfaces | --changes | --graph]\nBrowse {} structure without modifying source files.",
+                language::Language::supported_names()
             );
             return Ok(());
         } else if arg.to_string_lossy().starts_with('-') {

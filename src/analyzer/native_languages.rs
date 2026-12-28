@@ -38,6 +38,7 @@ fn definition(
 ) -> Definition {
     let comment = docs(node, source);
     Definition {
+        qualified_class: None,
         kind: super::SymbolKind::Other,
         name: name.to_owned(),
         detail: if comment.is_empty() {
@@ -132,6 +133,7 @@ fn swift(root: Node<'_>, source: &str, path: &Path) -> Analysis {
     }
     if !has_main && path.file_name().is_some_and(|name| name == "main.swift") {
         result.definitions.push(Definition {
+            qualified_class: None,
             kind: super::SymbolKind::Other,
             name: "main.swift".into(),
             detail: "Conventional Swift entry file; target not verified".into(),
@@ -277,6 +279,7 @@ fn kotlin(root: Node<'_>, source: &str, path: &Path) -> Analysis {
             {
                 // For the MVP, only direct top-level public/default-public
                 // names are package-qualified import candidates.
+                let mut qualified_class = None;
                 let entry = if public && top {
                     let qualified = if package.is_empty() {
                         name.to_owned()
@@ -285,9 +288,7 @@ fn kotlin(root: Node<'_>, source: &str, path: &Path) -> Analysis {
                     };
                     if !result.syntax_error {
                         if detail == "class" && path.extension().is_some_and(|e| e == "kt") {
-                            result
-                                .qualified_classes
-                                .insert(result.definitions.len(), qualified.clone());
+                            qualified_class = Some(qualified.clone());
                         }
                         result.qualified_names.push(qualified);
                     }
@@ -315,9 +316,9 @@ fn kotlin(root: Node<'_>, source: &str, path: &Path) -> Analysis {
                 } else {
                     None
                 };
-                result
-                    .definitions
-                    .push(definition(n, name, detail, source, entry));
+                let mut def = definition(n, name, detail, source, entry);
+                def.qualified_class = qualified_class;
+                result.definitions.push(def);
             }
         }
         let children: Vec<_> = n.named_children(&mut n.walk()).collect();

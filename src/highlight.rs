@@ -1,6 +1,6 @@
 //! Syntax-aware, cached source preview. Rendering preserves source bytes
 //! (except display-only tab/control expansion) and never runs source code.
-use crate::analyzer::Language;
+use crate::language::Language;
 use ratatui::{
     style::{Color, Modifier, Style},
     text::{Line, Span},
@@ -86,34 +86,16 @@ const KOTLIN_HIGHLIGHTS: &str = r#"; Kotlin-ng does not export a highlight query
 "#;
 
 fn config(lang: Language) -> Result<HighlightConfiguration, String> {
-    let (grammar, queries, locals): (tree_sitter::Language, String, &str) = match lang {
-        Language::Rust => (
-            tree_sitter_rust::LANGUAGE.into(),
-            tree_sitter_rust::HIGHLIGHTS_QUERY.into(),
-            "",
-        ),
-        Language::Python => (
-            tree_sitter_python::LANGUAGE.into(),
-            tree_sitter_python::HIGHLIGHTS_QUERY.into(),
-            "",
-        ),
+    let (queries, locals): (String, &str) = match lang {
+        Language::Rust => (tree_sitter_rust::HIGHLIGHTS_QUERY.into(), ""),
+        Language::Python => (tree_sitter_python::HIGHLIGHTS_QUERY.into(), ""),
         Language::Dart => (
-            tree_sitter_dart::LANGUAGE.into(),
             tree_sitter_dart::HIGHLIGHTS_QUERY.into(),
             tree_sitter_dart::LOCALS_QUERY,
         ),
-        Language::Swift => (
-            tree_sitter_swift::LANGUAGE.into(),
-            tree_sitter_swift::HIGHLIGHTS_QUERY.into(),
-            "",
-        ),
-        Language::Kotlin => (
-            tree_sitter_kotlin_ng::LANGUAGE.into(),
-            KOTLIN_HIGHLIGHTS.into(),
-            "",
-        ),
+        Language::Swift => (tree_sitter_swift::HIGHLIGHTS_QUERY.into(), ""),
+        Language::Kotlin => (KOTLIN_HIGHLIGHTS.into(), ""),
         Language::JavaScript => (
-            tree_sitter_javascript::LANGUAGE.into(),
             format!(
                 "{}\n{}",
                 tree_sitter_javascript::HIGHLIGHT_QUERY,
@@ -122,18 +104,12 @@ fn config(lang: Language) -> Result<HighlightConfiguration, String> {
             tree_sitter_javascript::LOCALS_QUERY,
         ),
         Language::TypeScript | Language::Tsx => {
-            let grammar = if lang == Language::Tsx {
-                tree_sitter_typescript::LANGUAGE_TSX.into()
-            } else {
-                tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()
-            };
             let jsx = if lang == Language::Tsx {
                 tree_sitter_javascript::JSX_HIGHLIGHT_QUERY
             } else {
                 ""
             };
             (
-                grammar,
                 format!(
                     "{}\n{}\n{}",
                     tree_sitter_javascript::HIGHLIGHT_QUERY,
@@ -146,7 +122,7 @@ fn config(lang: Language) -> Result<HighlightConfiguration, String> {
     };
     // No embedded-language injection for the first version. That would
     // require a separate injection registry, not a best-effort guess.
-    let mut cfg = HighlightConfiguration::new(grammar, lang.name(), &queries, "", locals)
+    let mut cfg = HighlightConfiguration::new(lang.grammar(), lang.name(), &queries, "", locals)
         .map_err(|e| e.to_string())?;
     cfg.configure(NAMES);
     Ok(cfg)

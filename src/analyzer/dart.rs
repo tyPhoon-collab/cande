@@ -289,6 +289,7 @@ pub(super) fn analyze(root: Node<'_>, source: &str) -> Result<Analysis, String> 
         definitions
             .entry((n.start_byte(), n.end_byte(), name.clone()))
             .or_insert(Definition {
+                qualified_class: None,
                 name,
                 kind: if category == "class" {
                     super::SymbolKind::Class
