@@ -19,10 +19,9 @@ pub(super) struct InterfaceLens {
 }
 
 fn is_usage(graph: &Graph, id: Id) -> bool {
-    matches!(
-        graph.nodes[id].site_role.as_deref(),
-        Some("caller" | "sender" | "sender candidate")
-    )
+    graph.nodes[id]
+        .site_role
+        .is_some_and(crate::model::SiteRole::is_usage)
 }
 
 pub(super) fn interface_for(graph: &Graph, id: Id) -> Option<Id> {
@@ -231,10 +230,10 @@ mod tests {
         let mut graph = Graph::new("demo".into());
         let entry = graph.add(Kind::Interface, "channel".into(), String::new(), None);
         let other = graph.add(Kind::Interface, "other".into(), String::new(), None);
-        let mut add = |parent, role: &str, path: &str, line| {
+        let mut add = |parent, role: crate::model::SiteRole, path: &str, line| {
             let id = graph.add(
                 Kind::InterfaceSite,
-                role.into(),
+                role.label().into(),
                 String::new(),
                 Some(Location {
                     path: path.into(),
@@ -242,13 +241,13 @@ mod tests {
                     end_line: line,
                 }),
             );
-            graph.nodes[id].site_role = Some(role.into());
+            graph.nodes[id].site_role = Some(role);
             graph.link(parent, id, Relation::Contains);
             id
         };
-        let handler = add(entry, "handler", "main.ts", 8);
-        let usage = add(entry, "caller", "preload.ts", 42);
-        add(other, "caller", "unrelated.ts", 5);
+        let handler = add(entry, crate::model::SiteRole::Handler, "main.ts", 8);
+        let usage = add(entry, crate::model::SiteRole::Caller, "preload.ts", 42);
+        add(other, crate::model::SiteRole::Caller, "unrelated.ts", 5);
         let mut changes = ChangeLens::default();
         changes.matches.insert(entry, vec![handler]);
         let mut lens = InterfaceLens::new(&graph, handler).unwrap();

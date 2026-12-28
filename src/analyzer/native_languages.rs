@@ -38,6 +38,7 @@ fn definition(
 ) -> Definition {
     let comment = docs(node, source);
     Definition {
+        kind: super::SymbolKind::Other,
         name: name.to_owned(),
         detail: if comment.is_empty() {
             kind.to_owned()
@@ -131,6 +132,7 @@ fn swift(root: Node<'_>, source: &str, path: &Path) -> Analysis {
     }
     if !has_main && path.file_name().is_some_and(|name| name == "main.swift") {
         result.definitions.push(Definition {
+            kind: super::SymbolKind::Other,
             name: "main.swift".into(),
             detail: "Conventional Swift entry file; target not verified".into(),
             line: 1,

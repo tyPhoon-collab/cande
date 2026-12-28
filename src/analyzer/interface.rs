@@ -1,7 +1,7 @@
 //! Static interface declarations and call sites. Providers emit common
 //! records with source locations, never execute code or query a live server.
 use super::{Import, Language, resolve, value};
-use crate::model::{Graph, Id, InterfaceInfo, Kind, Location, Relation};
+use crate::model::{Graph, Id, InterfaceInfo, Kind, Location, Relation, SiteRole};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
@@ -10,7 +10,7 @@ use tree_sitter::Node;
 
 #[derive(Clone, Debug)]
 struct Site {
-    role: String,
+    role: SiteRole,
     name: String,
     location: Location,
     detail: String,
@@ -20,14 +20,14 @@ struct Site {
 }
 impl Site {
     fn new(
-        role: &str,
+        role: SiteRole,
         name: impl Into<String>,
         n: Node<'_>,
         path: &Path,
         detail: impl Into<String>,
     ) -> Self {
         Self {
-            role: role.into(),
+            role,
             name: name.into(),
             location: Location {
                 path: path.to_string_lossy().into_owned(),
@@ -79,7 +79,7 @@ struct ImportBinding {
 #[derive(Clone, Debug)]
 struct Call {
     kind: &'static str,
-    role: &'static str,
+    role: SiteRole,
     channel: Expr,
     argument: Option<Expr>,
     mux: bool,
@@ -222,7 +222,13 @@ fn object_members(n: Node<'_>, src: &str, path: &Path) -> Vec<Site> {
                 .or_else(|| p.child_by_field_name("name"))
                 .or_else(|| (p.kind() == "shorthand_property_identifier").then_some(p))?;
             let name = key(k, src)?;
-            Some(Site::new("binding", name, p, path, "Bridge object member"))
+            Some(Site::new(
+                SiteRole::Binding,
+                name,
+                p,
+                path,
+                "Bridge object member",
+            ))
         })
         .collect()
 }
@@ -256,7 +262,7 @@ fn import_bindings(n: Node<'_>, src: &str, f: &mut Facts) {
 }
 fn contract_member(n: Node<'_>, src: &str, path: &Path) -> Option<Site> {
     let name = key(n.child_by_field_name("name")?, src)?;
-    let mut site = Site::new("contract", name, n, path, value(n, src));
+    let mut site = Site::new(SiteRole::Contract, name, n, path, value(n, src));
     let ty = n.child_by_field_name("type").and_then(|x| x.named_child(0));
     let signature = ty.filter(|n| n.kind() == "function_type").unwrap_or(n);
     site.input = signature
@@ -415,7 +421,7 @@ fn collect_ecma(root: Node<'_>, src: &str, path: &Path) -> Facts {
                             f.aliases.entry(value(name, src).into()).or_insert((
                                 map.into(),
                                 Site::new(
-                                    "contract",
+                                    SiteRole::Contract,
                                     value(name, src),
                                     n,
                                     path,
@@ -467,7 +473,7 @@ fn collect_ecma(root: Node<'_>, src: &str, path: &Path) -> Facts {
                     members: object_members(obj, src, path),
                     at: n.start_byte(),
                     site: Site::new(
-                        "expose",
+                        SiteRole::Expose,
                         "contextBridge",
                         n,
                         path,
@@ -478,11 +484,11 @@ fn collect_ecma(root: Node<'_>, src: &str, path: &Path) -> Facts {
             continue;
         }
         let (kind, role) = match (imported, method) {
-            (Some("ipcMain"), "handle" | "handleOnce") => ("invoke", "handler"),
-            (Some("ipcRenderer"), "invoke") => ("invoke", "caller"),
-            (Some("ipcMain"), "on" | "once") => ("to-main", "handler"),
-            (Some("ipcRenderer"), "send" | "sendSync") => ("to-main", "sender"),
-            (Some("ipcRenderer"), "on" | "once") => ("to-renderer", "listener"),
+            (Some("ipcMain"), "handle" | "handleOnce") => ("invoke", SiteRole::Handler),
+            (Some("ipcRenderer"), "invoke") => ("invoke", SiteRole::Caller),
+            (Some("ipcMain"), "on" | "once") => ("to-main", SiteRole::Handler),
+            (Some("ipcRenderer"), "send" | "sendSync") => ("to-main", SiteRole::Sender),
+            (Some("ipcRenderer"), "on" | "once") => ("to-renderer", SiteRole::Listener),
             (_, "send")
                 if obj.kind() == "member_expression"
                     && obj
@@ -490,11 +496,11 @@ fn collect_ecma(root: Node<'_>, src: &str, path: &Path) -> Facts {
                         .is_some_and(|p| value(p, src) == "webContents")
                     && f.imports.iter().any(|i| i.source == "electron") =>
             {
-                ("to-renderer", "sender candidate")
+                ("to-renderer", SiteRole::SenderCandidate)
             }
             _ => continue,
         };
-        let mux = role == "handler"
+        let mux = role == SiteRole::Handler
             && kind == "invoke"
             && args
                 .get(1)
@@ -599,14 +605,14 @@ fn collect_mcp(root: Node<'_>, src: &str, path: &Path) -> Facts {
             .map(|p| value(p, src).to_owned());
         let mut sites = vec![
             Site::new(
-                "handler",
+                SiteRole::Handler,
                 "Rust tool handler",
                 n,
                 path,
                 "rmcp tool function",
             ),
             Site::new(
-                "declare",
+                SiteRole::Declare,
                 "#[tool]",
                 attribute,
                 path,
@@ -628,7 +634,7 @@ fn collect_mcp(root: Node<'_>, src: &str, path: &Path) -> Facts {
                 .collect();
             if let [s] = found.as_slice() {
                 sites.push(Site::new(
-                    "contract",
+                    SiteRole::Contract,
                     format!("Input {type_name}"),
                     *s,
                     path,
@@ -911,13 +917,13 @@ fn create_records(ctx: &Context<'_>) -> Vec<Record> {
         let exact = items.iter().all(|(_, _, r)| *r);
         for (path, c, _) in items {
             let mut site = c.site.clone();
-            if c.role == "handler" || c.role == "listener" {
+            if c.role == SiteRole::Handler || c.role == SiteRole::Listener {
                 handlers += 1;
             } else {
                 callers += 1;
             }
             if mux
-                && c.role == "caller"
+                && c.role == SiteRole::Caller
                 && let Some(values) = c
                     .argument
                     .as_ref()
@@ -931,7 +937,7 @@ fn create_records(ctx: &Context<'_>) -> Vec<Record> {
         }
         sites.sort_by_key(|s| {
             (
-                !matches!(s.role.as_str(), "handler" | "listener"),
+                !matches!(s.role, SiteRole::Handler | SiteRole::Listener),
                 s.location.path.clone(),
                 s.location.line,
             )
@@ -1030,7 +1036,7 @@ pub(super) fn index(
             let module = modules.get(Path::new(&s.location.path)).copied();
             let title = format!(
                 "{} · {} · {}",
-                s.role,
+                s.role.label(),
                 s.name,
                 Path::new(&s.location.path)
                     .file_name()

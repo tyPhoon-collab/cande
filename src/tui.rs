@@ -1716,7 +1716,7 @@ mod tests {
         g.link(folder, entry, Relation::Contains);
         g.link(0, module, Relation::Contains);
         g.link(module, symbol, Relation::Contains);
-        g.link(entry, symbol, Relation::Exposes);
+        g.set_entry_target(entry, symbol);
         let mut a = App::new(PathBuf::from("."), g, Duration::ZERO);
         a.switch(View::Entrypoints);
         assert_eq!(a.left_nodes(), vec![group]);
@@ -1780,8 +1780,8 @@ mod tests {
                 end_line: 42,
             }),
         );
-        g.nodes[handler].site_role = Some("handler".into());
-        g.nodes[caller].site_role = Some("caller".into());
+        g.nodes[handler].site_role = Some(crate::model::SiteRole::Handler);
+        g.nodes[caller].site_role = Some(crate::model::SiteRole::Caller);
         g.link(ep, handler, Relation::Contains);
         g.link(ep, caller, Relation::Contains);
         let module = g.add(Kind::Module, "preload".into(), String::new(), None);

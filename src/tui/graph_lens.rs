@@ -38,7 +38,7 @@ pub(super) struct GraphLens {
 
 pub(super) fn initial_anchor(graph: &Graph) -> Option<Id> {
     let mut degree = BTreeMap::<Id, usize>::new();
-    for e in &graph.edges {
+    for e in graph.edges() {
         if e.relation == Relation::Imports {
             *degree.entry(e.from).or_default() += 1;
             *degree.entry(e.to).or_default() += 1;

@@ -40,6 +40,54 @@ pub struct InterfaceInfo {
     pub output: Option<String>,
     pub confidence: String,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SiteRole {
+    Handler,
+    Binding,
+    Contract,
+    Declare,
+    Expose,
+    Listener,
+    Caller,
+    Sender,
+    #[serde(rename = "sender candidate")]
+    SenderCandidate,
+}
+impl SiteRole {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Handler => "handler",
+            Self::Binding => "binding",
+            Self::Contract => "contract",
+            Self::Declare => "declare",
+            Self::Expose => "expose",
+            Self::Listener => "listener",
+            Self::Caller => "caller",
+            Self::Sender => "sender",
+            Self::SenderCandidate => "sender candidate",
+        }
+    }
+    pub fn rank(self) -> u8 {
+        match self {
+            Self::Handler | Self::Binding => 0,
+            Self::Contract => 1,
+            Self::Declare | Self::Expose => 2,
+            Self::Listener => 3,
+            Self::Caller | Self::Sender | Self::SenderCandidate => 4,
+        }
+    }
+    pub fn is_usage(self) -> bool {
+        matches!(self, Self::Caller | Self::Sender | Self::SenderCandidate)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SymbolKind {
+    Class,
+    Other,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct Node {
     pub id: Id,
@@ -52,7 +100,12 @@ pub struct Node {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub interface: Option<InterfaceInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub site_role: Option<String>,
+    pub site_role: Option<SiteRole>,
+    #[serde(skip)]
+    pub symbol_kind: Option<SymbolKind>,
+    // The primary navigation target is distinct from related Exposes links.
+    #[serde(skip)]
+    entry_target: Option<Id>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub enum Relation {
@@ -71,7 +124,11 @@ pub struct Edge {
 #[derive(Clone, Debug, Serialize)]
 pub struct Graph {
     pub nodes: Vec<Node>,
-    pub edges: BTreeSet<Edge>,
+    edges: BTreeSet<Edge>,
+    #[serde(skip)]
+    outgoing: BTreeMap<(Id, Relation), BTreeSet<Id>>,
+    #[serde(skip)]
+    incoming: BTreeMap<(Id, Relation), BTreeSet<Id>>,
     pub warnings: Vec<String>,
     pub source_revisions: BTreeMap<String, u64>,
 }
@@ -91,6 +148,8 @@ impl Graph {
         let mut g = Self {
             nodes: Vec::new(),
             edges: BTreeSet::new(),
+            outgoing: BTreeMap::new(),
+            incoming: BTreeMap::new(),
             warnings: Vec::new(),
             source_revisions: BTreeMap::new(),
         };
@@ -114,13 +173,41 @@ impl Graph {
             evidence: Vec::new(),
             interface: None,
             site_role: None,
+            symbol_kind: None,
+            entry_target: None,
         });
         id
     }
     pub fn link(&mut self, from: Id, to: Id, relation: Relation) {
-        if from != to {
-            self.edges.insert(Edge { from, to, relation });
+        assert!(
+            from < self.nodes.len() && to < self.nodes.len(),
+            "invalid graph endpoint"
+        );
+        if from != to && self.edges.insert(Edge { from, to, relation }) {
+            self.outgoing
+                .entry((from, relation))
+                .or_default()
+                .insert(to);
+            self.incoming
+                .entry((to, relation))
+                .or_default()
+                .insert(from);
         }
+    }
+    pub fn edges(&self) -> &BTreeSet<Edge> {
+        &self.edges
+    }
+    pub fn set_entry_target(&mut self, entry: Id, target: Id) {
+        assert_eq!(self.nodes[entry].kind, Kind::Entrypoint);
+        assert!(matches!(
+            self.nodes[target].kind,
+            Kind::Symbol | Kind::Module | Kind::File
+        ));
+        self.nodes[entry].entry_target = Some(target);
+        self.link(entry, target, Relation::Exposes);
+    }
+    pub fn entry_target(&self, entry: Id) -> Option<Id> {
+        self.nodes[entry].entry_target
     }
     pub fn of_kind(&self, kind: Kind) -> Vec<Id> {
         self.nodes
@@ -130,17 +217,19 @@ impl Graph {
             .collect()
     }
     pub fn outgoing(&self, id: Id, relation: Relation) -> Vec<Id> {
-        self.edges
-            .iter()
-            .filter(|e| e.from == id && e.relation == relation)
-            .map(|e| e.to)
+        self.outgoing
+            .get(&(id, relation))
+            .into_iter()
+            .flatten()
+            .copied()
             .collect()
     }
     pub fn incoming(&self, id: Id, relation: Relation) -> Vec<Id> {
-        self.edges
-            .iter()
-            .filter(|e| e.to == id && e.relation == relation)
-            .map(|e| e.from)
+        self.incoming
+            .get(&(id, relation))
+            .into_iter()
+            .flatten()
+            .copied()
             .collect()
     }
     pub fn reachable(&self, root: Id) -> Vec<Id> {
@@ -185,14 +274,7 @@ impl Graph {
             .collect();
         ids.sort_by_key(|&i| {
             let n = &self.nodes[i];
-            let rank = match n.site_role.as_deref() {
-                Some("handler" | "binding") => 0,
-                Some("contract") => 1,
-                Some("declare" | "expose") => 2,
-                Some("listener") => 3,
-                Some(_) => 4,
-                None => 0,
-            };
+            let rank = n.site_role.map_or(0, SiteRole::rank);
             (rank, &n.name, i)
         });
         ids
@@ -221,9 +303,8 @@ impl Graph {
         }
         if self.nodes[id].kind == Kind::Entrypoint {
             return self
-                .outgoing(id, Relation::Exposes)
-                .first()
-                .and_then(|id| self.module_for(*id));
+                .entry_target(id)
+                .and_then(|target| self.module_for(target));
         }
         if self.nodes[id].kind == Kind::InterfaceSite {
             return self
@@ -280,6 +361,30 @@ mod tests {
             .insert("a.rs".into(), source_revision("fn a() {}"));
         assert!(g.source_is_current("a.rs", "fn a() {}"));
         assert!(!g.source_is_current("a.rs", "fn b() {}"));
+    }
+    #[test]
+    fn primary_entry_target_is_not_the_first_related_node() {
+        let mut g = Graph::new("demo".into());
+        let related = g.add(Kind::Module, "related".into(), String::new(), None);
+        let primary = g.add(Kind::Module, "main".into(), String::new(), None);
+        let entry = g.add(Kind::Entrypoint, "start".into(), String::new(), None);
+        g.link(entry, related, Relation::Exposes);
+        assert_eq!(g.module_for(entry), None);
+        g.set_entry_target(entry, primary);
+        assert_eq!(g.outgoing(entry, Relation::Exposes), vec![related, primary]);
+        assert_eq!(g.module_for(entry), Some(primary));
+        g.link(entry, related, Relation::Exposes);
+        assert_eq!(g.incoming(related, Relation::Exposes), vec![entry]);
+        assert_eq!(g.edges().len(), 2);
+        let cloned = g.clone();
+        assert_eq!(cloned.module_for(entry), Some(primary));
+        assert_eq!(
+            cloned.outgoing(entry, Relation::Exposes),
+            vec![related, primary]
+        );
+        let json = serde_json::to_value(&g).unwrap();
+        assert!(json.get("incoming").is_none());
+        assert!(json["nodes"][entry].get("entry_target").is_none());
     }
     #[test]
     fn reachability_deduplicates_cycles() {

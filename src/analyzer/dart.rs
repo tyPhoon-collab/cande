@@ -290,6 +290,11 @@ pub(super) fn analyze(root: Node<'_>, source: &str) -> Result<Analysis, String> 
             .entry((n.start_byte(), n.end_byte(), name.clone()))
             .or_insert(Definition {
                 name,
+                kind: if category == "class" {
+                    super::SymbolKind::Class
+                } else {
+                    super::SymbolKind::Other
+                },
                 detail: category.into(),
                 line,
                 end_line,
@@ -477,7 +482,7 @@ fn find_class(graph: &Graph, module: Id, name: &str) -> Option<Id> {
         .filter(|&id| {
             graph.nodes[id].kind == Kind::Symbol
                 && graph.nodes[id].name == name
-                && graph.nodes[id].detail == "class"
+                && graph.nodes[id].symbol_kind == Some(super::SymbolKind::Class)
         })
         .collect();
     if matches.len() == 1 {
@@ -508,7 +513,9 @@ pub(super) fn index(
                 node.location
                     .as_ref()
                     .is_some_and(|loc| Path::new(&loc.path) == path)
-                    && node.name.starts_with("main · ")
+                    && graph
+                        .entry_target(id)
+                        .is_some_and(|target| graph.nodes[target].name == "main")
             })
             .collect();
         let [entry] = entries.as_slice() else {

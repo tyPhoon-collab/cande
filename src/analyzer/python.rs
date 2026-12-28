@@ -106,6 +106,7 @@ pub(super) fn analyze(root: Node<'_>, source: &str, path: &Path) -> Analysis {
                         n.kind().into()
                     };
                     result.definitions.push(Definition {
+                        kind: super::SymbolKind::Other,
                         name,
                         detail,
                         entry,
@@ -125,6 +126,7 @@ pub(super) fn analyze(root: Node<'_>, source: &str, path: &Path) -> Analysis {
                     let name = value(left, source).to_owned();
                     let entry = (!name.starts_with('_')).then_some(EntryClass::Value);
                     result.definitions.push(Definition {
+                        kind: super::SymbolKind::Other,
                         name,
                         detail: "module assignment".into(),
                         entry,
@@ -136,6 +138,7 @@ pub(super) fn analyze(root: Node<'_>, source: &str, path: &Path) -> Analysis {
             "if_statement" if is_main_guard(n, source) => {
                 guard = true;
                 result.definitions.push(Definition {
+                    kind: super::SymbolKind::Other,
                     name: "__main__ guard".into(),
                     detail: "Python direct-execution guard".into(),
                     entry: Some(EntryClass::Launch),
@@ -152,6 +155,7 @@ pub(super) fn analyze(root: Node<'_>, source: &str, path: &Path) -> Analysis {
         result.definitions.insert(
             0,
             Definition {
+                kind: super::SymbolKind::Other,
                 name: "__main__ module".into(),
                 detail: "Python package execution candidate".into(),
                 entry: Some(EntryClass::Launch),

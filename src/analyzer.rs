@@ -4,7 +4,7 @@ mod manifest;
 mod native_languages;
 mod python;
 
-use crate::model::{Graph, Id, Kind, Location, Relation, source_revision};
+use crate::model::{Graph, Id, Kind, Location, Relation, SymbolKind, source_revision};
 use std::{
     collections::BTreeMap,
     error::Error,
@@ -100,6 +100,7 @@ impl EntryClass {
 #[derive(Debug)]
 struct Definition {
     name: String,
+    kind: SymbolKind,
     detail: String,
     line: usize,
     end_line: usize,
@@ -291,6 +292,7 @@ fn ecma_export_definition(n: Node<'_>, source: &str) -> Option<Definition> {
         };
     Some(Definition {
         name,
+        kind: SymbolKind::Other,
         detail: format!("{} · syntactic export", rhs.kind()),
         line: n.start_position().row + 1,
         end_line: n.end_position().row + 1,
@@ -469,6 +471,7 @@ impl LanguageAdapter for TreeSitterAdapter {
                 };
                 result.definitions.push(Definition {
                     name,
+                    kind: SymbolKind::Other,
                     detail,
                     line: n.start_position().row + 1,
                     end_line: n.end_position().row + 1,
@@ -798,6 +801,7 @@ pub fn index(root: &Path) -> Result<Graph, Box<dyn Error>> {
                 def.detail,
                 Some(loc.clone()),
             );
+            graph.nodes[s].symbol_kind = Some(def.kind);
             if let Some(name) = a.qualified_classes.get(&index) {
                 classes.entry(name.clone()).or_default().push(s);
             }
@@ -836,7 +840,7 @@ pub fn index(root: &Path) -> Result<Graph, Box<dyn Error>> {
                         })
                 };
                 graph.link(parent, e, Relation::Contains);
-                graph.link(e, s, Relation::Exposes);
+                graph.set_entry_target(e, s);
             }
         }
         imports.push((path, module, a.imports));
@@ -887,6 +891,24 @@ pub fn index(root: &Path) -> Result<Graph, Box<dyn Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn flutter_launch_keeps_main_as_primary_target() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/flutter-primary");
+        let graph = index(&root).unwrap();
+        let entry = graph
+            .nodes
+            .iter()
+            .find(|n| n.kind == Kind::Entrypoint && n.name.starts_with("Flutter ·"))
+            .unwrap();
+        let links = graph.outgoing(entry.id, Relation::Exposes);
+        assert_eq!(links.len(), 2);
+        assert_eq!(graph.nodes[links[0]].name, "Wrapper");
+        let module = graph.module_for(entry.id).unwrap();
+        assert_eq!(
+            graph.nodes[module].location.as_ref().unwrap().path,
+            "main.dart"
+        );
+    }
     #[test]
     fn rust_definitions_and_entry() {
         let a = TreeSitterAdapter(Language::Rust)

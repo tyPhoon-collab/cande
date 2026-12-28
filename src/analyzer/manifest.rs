@@ -610,8 +610,7 @@ pub(super) fn index(
         // the exact same symbol; preserve distinct named manifest targets.
         let existing = c.target.and_then(|target| {
             graph.entry_children(category).into_iter().find(|&id| {
-                graph.nodes[id].evidence.is_empty()
-                    && graph.outgoing(id, Relation::Exposes).contains(&target)
+                graph.nodes[id].evidence.is_empty() && graph.entry_target(id) == Some(target)
             })
         });
         let detail = format!("{} · {resolution}", c.detail);
@@ -626,7 +625,7 @@ pub(super) fn index(
         graph.nodes[id].evidence = c.evidence;
         graph.link(category, id, Relation::Contains);
         if let Some(target) = c.target {
-            graph.link(id, target, Relation::Exposes);
+            graph.set_entry_target(id, target);
         }
     }
 }

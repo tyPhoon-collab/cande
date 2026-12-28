@@ -74,7 +74,7 @@ pub(super) struct ProductMap {
 impl ProductMap {
     pub(super) fn new(graph: &Graph, changes: Option<&ChangeLens>) -> Self {
         let mut children = BTreeMap::<Id, Vec<Id>>::new();
-        for e in &graph.edges {
+        for e in graph.edges() {
             if e.relation == Relation::Contains
                 && graph.nodes[e.to].kind == Kind::Module
                 && matches!(graph.nodes[e.from].kind, Kind::Product | Kind::Module)
