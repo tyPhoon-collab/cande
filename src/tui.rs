@@ -2,8 +2,10 @@ mod graph_lens;
 mod interface_lens;
 mod keys;
 use keys::Cmd;
+mod preview;
 mod product_map;
 mod render;
+mod terminal;
 mod workspace;
 use graph_lens::GraphLens;
 use interface_lens::InterfaceLens;
@@ -16,14 +18,9 @@ use crate::{
     highlight::PreviewCache,
     model::{Graph, Id, Kind, Relation},
 };
-use crossterm::{
-    event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
-    execute,
-    terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
-};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::{
-    Frame, Terminal,
-    backend::CrosstermBackend,
+    Frame,
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
@@ -33,7 +30,6 @@ use std::{
     cell::{Cell, RefCell},
     error::Error,
     fs,
-    io::{self, Stdout},
     path::{Path, PathBuf},
     process::Command,
     time::{Duration, Instant},
@@ -922,28 +918,6 @@ impl App {
         Action::None
     }
 }
-type Screen = Terminal<CrosstermBackend<Stdout>>;
-fn enter() -> io::Result<Screen> {
-    enable_raw_mode()?;
-    let mut out = io::stdout();
-    if let Err(e) = execute!(out, EnterAlternateScreen) {
-        let _ = disable_raw_mode();
-        return Err(e);
-    }
-    match Terminal::new(CrosstermBackend::new(out)) {
-        Ok(t) => Ok(t),
-        Err(e) => {
-            let _ = disable_raw_mode();
-            let _ = execute!(io::stdout(), LeaveAlternateScreen);
-            Err(e)
-        }
-    }
-}
-fn leave(t: &mut Screen) {
-    let _ = disable_raw_mode();
-    let _ = execute!(t.backend_mut(), LeaveAlternateScreen);
-    let _ = t.show_cursor();
-}
 fn open_editor(root: &Path, graph: &Graph, id: Id) -> Result<(), Box<dyn Error>> {
     for e in &graph.nodes[id].evidence {
         if !graph.source_is_current(&e.path, &fs::read_to_string(root.join(&e.path))?) {
@@ -980,55 +954,57 @@ fn open_editor(root: &Path, graph: &Graph, id: Id) -> Result<(), Box<dyn Error>>
     }
     Ok(())
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum StartupMode {
+    #[default]
+    Map,
+    Entries,
+    Interfaces,
+    Changes,
+    Graph,
+}
 pub fn run(
     root: PathBuf,
     graph: Graph,
     elapsed: Duration,
-    entries: bool,
-    interfaces: bool,
-    changes: bool,
-    local_graph: bool,
+    mode: StartupMode,
 ) -> Result<(), Box<dyn Error>> {
     let mut app = App::new(root, graph, elapsed);
-    if local_graph {
-        if let Some(id) = graph_lens::initial_anchor(&app.graph) {
-            app.jump(id);
-            app.nav.graph_lens = Some(GraphLens::new(id));
-        }
-    } else if changes {
-        app.switch(View::Changes);
-    } else if interfaces {
-        app.switch(View::Interfaces);
-    } else if entries {
-        app.switch(View::Entrypoints);
-    } else {
-        app.load_changes();
-    }
-    let mut term = enter()?;
-    let result = (|| -> Result<(), Box<dyn Error>> {
-        loop {
-            term.draw(|f| app.draw(f))?;
-            if let Event::Key(k) = event::read()? {
-                match app.key(k) {
-                    Action::Quit => return Ok(()),
-                    Action::Editor(id) => {
-                        leave(&mut term);
-                        if let Err(e) = open_editor(&app.root, &app.graph, id) {
-                            app.status = e.to_string();
-                        }
-                        term = enter()?;
-                    }
-                    Action::None => {}
-                }
+    match mode {
+        StartupMode::Graph => {
+            if let Some(id) = graph_lens::initial_anchor(&app.graph) {
+                app.jump(id);
+                app.nav.graph_lens = Some(GraphLens::new(id));
             }
         }
-    })();
-    leave(&mut term);
-    result
+        StartupMode::Changes => app.switch(View::Changes),
+        StartupMode::Interfaces => app.switch(View::Interfaces),
+        StartupMode::Entries => app.switch(View::Entrypoints),
+        StartupMode::Map => app.load_changes(),
+    }
+    let mut term = terminal::Session::enter()?;
+    loop {
+        term.screen.draw(|f| app.draw(f))?;
+        if let Event::Key(k) = event::read()? {
+            match app.key(k) {
+                Action::Quit => return Ok(()),
+                Action::Editor(id) => {
+                    // Restore the real shell while the editor owns the terminal.
+                    drop(term);
+                    if let Err(e) = open_editor(&app.root, &app.graph, id) {
+                        app.status = e.to_string();
+                    }
+                    term = terminal::Session::enter()?;
+                }
+                Action::None => {}
+            }
+        }
+    }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ratatui::Terminal;
     #[test]
     fn refresh_identity_tracks_unique_symbols_not_line_offsets() {
         let mut old = Graph::new("demo".into());

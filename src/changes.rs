@@ -40,18 +40,142 @@ fn paths(bytes: Vec<u8>) -> Result<BTreeSet<String>, String> {
         .map(str::to_owned)
         .collect())
 }
-fn current_ranges(diff: &[u8]) -> Vec<(usize, usize)> {
-    String::from_utf8_lossy(diff)
-        .lines()
-        .filter_map(|line| {
-            let hunk = line.strip_prefix("@@ -")?;
-            let (_, next) = hunk.split_once(" +")?;
-            let (range, _) = next.split_once(" @@")?;
-            let (start, count) = range.split_once(',').unwrap_or((range, "1"));
-            let (start, count) = (start.parse::<usize>().ok()?, count.parse::<usize>().ok()?);
-            (count > 0 && start > 0).then(|| (start, start.saturating_add(count.saturating_sub(1))))
-        })
-        .collect()
+fn current_range(line: &[u8]) -> Option<(usize, usize)> {
+    let line = std::str::from_utf8(line).ok()?;
+    let hunk = line.strip_prefix("@@ -")?;
+    let (_, next) = hunk.split_once(" +")?;
+    let (range, _) = next.split_once(" @@")?;
+    let (start, count) = range.split_once(',').unwrap_or((range, "1"));
+    let (start, count) = (start.parse::<usize>().ok()?, count.parse::<usize>().ok()?);
+    (count > 0 && start > 0).then(|| (start, start.saturating_add(count.saturating_sub(1))))
+}
+
+// Git uses C quoting for control/non-ASCII bytes and an extra tab after
+// unquoted paths containing spaces. Read the current-side patch header,
+// never the ambiguous space-separated "diff --git" paths.
+fn patch_path(raw: &[u8]) -> Result<Option<String>, String> {
+    if raw == b"/dev/null" {
+        return Ok(None);
+    }
+    let invalid = || "Invalid current-side Git patch path".to_owned();
+    let mut bytes = Vec::new();
+    if raw.first() == Some(&b'"') {
+        let mut input = raw.iter().copied().skip(1);
+        loop {
+            match input.next().ok_or_else(invalid)? {
+                b'"' => {
+                    if input.any(|b| b != b'\t') {
+                        return Err(invalid());
+                    }
+                    break;
+                }
+                b'\\' => {
+                    let escaped = input.next().ok_or_else(invalid)?;
+                    let decoded = match escaped {
+                        b'a' => 7,
+                        b'b' => 8,
+                        b't' => 9,
+                        b'n' => 10,
+                        b'v' => 11,
+                        b'f' => 12,
+                        b'r' => 13,
+                        b'\\' | b'"' => escaped,
+                        b'0'..=b'3' => {
+                            let mut value = escaped - b'0';
+                            for _ in 0..2 {
+                                let next = input
+                                    .next()
+                                    .filter(|b| matches!(b, b'0'..=b'7'))
+                                    .ok_or_else(invalid)?;
+                                value = value * 8 + (next - b'0');
+                            }
+                            value
+                        }
+                        _ => return Err(invalid()),
+                    };
+                    bytes.push(decoded);
+                }
+                other => bytes.push(other),
+            }
+        }
+    } else {
+        bytes.extend_from_slice(raw.strip_suffix(b"\t").unwrap_or(raw));
+    }
+    let path = bytes.strip_prefix(b"b/").ok_or_else(invalid)?;
+    Ok(Some(
+        String::from_utf8(path.to_vec()).map_err(|_| "Git paths are not UTF-8")?,
+    ))
+}
+
+type RangeMap = BTreeMap<String, Vec<(usize, usize)>>;
+
+fn patch_ranges(diff: &[u8]) -> Result<RangeMap, String> {
+    let mut result = RangeMap::new();
+    let mut current = None;
+    let mut header = false;
+    for line in diff.split(|&b| b == b'\n') {
+        if line.starts_with(b"diff --git ") {
+            current = None;
+            header = true;
+        } else if header && let Some(path) = line.strip_prefix(b"+++ ") {
+            current = patch_path(path)?;
+            header = false;
+        } else if line.starts_with(b"@@ -") {
+            if let (Some(path), Some(range)) = (&current, current_range(line)) {
+                result.entry(path.clone()).or_default().push(range);
+            }
+            header = false;
+        }
+    }
+    Ok(result)
+}
+
+// Bound the argument size for repositories with many paths. One patch per
+// batch rather than one subprocess per file; literal pathspecs remain in force.
+fn tracked_ranges(root: &Path, selected: &[&str]) -> Result<RangeMap, String> {
+    let mut result = BTreeMap::new();
+    let mut start = 0;
+    while start < selected.len() {
+        let mut end = start;
+        let mut bytes = 0;
+        while end < selected.len() {
+            let size = selected[end].len() + 1;
+            if end > start && bytes + size > 16_000 {
+                break;
+            }
+            bytes += size;
+            end += 1;
+        }
+        let batch = &selected[start..end];
+        let mut args = vec![
+            "-c",
+            "core.quotePath=true",
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            "--relative",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "--line-prefix=",
+            "--unified=0",
+            "--output-indicator-new=+",
+            "--output-indicator-old=-",
+            "--output-indicator-context= ",
+            "HEAD",
+            "--",
+        ];
+        args.extend_from_slice(batch);
+        for (path, ranges) in patch_ranges(&git(root, &args)?)? {
+            if !batch.contains(&path.as_str()) {
+                return Err("Unexpected path in Git patch".into());
+            }
+            result.insert(path, ranges);
+        }
+        start = end;
+    }
+    Ok(result)
 }
 #[derive(Debug)]
 enum Lines {
@@ -120,6 +244,12 @@ impl ChangeLens {
             files: tracked.union(&untracked).count(),
             ..Self::default()
         };
+        let indexed_tracked: Vec<_> = tracked
+            .difference(&untracked)
+            .filter(|p| graph.source_revisions.contains_key(*p))
+            .map(String::as_str)
+            .collect();
+        let mut tracked_changes = tracked_ranges(root, &indexed_tracked)?;
         let mut lines = BTreeMap::new();
         for path in tracked.union(&untracked) {
             if !graph.source_revisions.contains_key(path) {
@@ -129,22 +259,7 @@ impl ChangeLens {
             let current = if untracked.contains(path) {
                 Lines::All
             } else {
-                let diff = git(
-                    root,
-                    &[
-                        "diff",
-                        "--no-color",
-                        "--no-ext-diff",
-                        "--no-textconv",
-                        "--no-renames",
-                        "--relative",
-                        "--unified=0",
-                        "HEAD",
-                        "--",
-                        path,
-                    ],
-                )?;
-                let ranges = current_ranges(&diff);
+                let ranges = tracked_changes.remove(path).unwrap_or_default();
                 if ranges.is_empty() {
                     result.without_current_lines += 1;
                 }
@@ -194,7 +309,29 @@ mod tests {
     #[test]
     fn only_current_side_hunks_count() {
         let patch = b"@@ -2,3 +2,0 @@\n-foo\n@@ -8 +5,2 @@\n+bar\n+baz\n@@ -10 +9 @@\n+new\n+@@ -3 +999 @@\n";
-        assert_eq!(current_ranges(patch), vec![(5, 6), (9, 9)]);
+        assert_eq!(
+            patch
+                .split(|&b| b == b'\n')
+                .filter_map(current_range)
+                .collect::<Vec<_>>(),
+            vec![(5, 6), (9, 9)]
+        );
+    }
+    #[test]
+    fn batched_patch_respects_current_path_and_quoted_bytes() {
+        let patch = b"diff --git a/with space.ts b/with space.ts\n--- a/with space.ts\t\n+++ b/with space.ts\t\n@@ -1 +2,2 @@\n-a\n+++ b/fake.ts\n+@@ -1 +999 @@\ndiff --git \"a/\\303\\251.ts\" \"b/\\303\\251.ts\"\n--- \"a/\\303\\251.ts\"\n+++ \"b/\\303\\251.ts\"\n@@ -2 +7 @@\n+x\ndiff --git a/deleted.ts b/deleted.ts\n--- a/deleted.ts\n+++ /dev/null\n@@ -2 +0,0 @@\n-x\n";
+        assert_eq!(
+            patch_ranges(patch).unwrap(),
+            BTreeMap::from([
+                ("with space.ts".into(), vec![(2, 3)]),
+                ("é.ts".into(), vec![(7, 7)]),
+            ])
+        );
+        assert_eq!(
+            patch_path(b"\"b/line\\nname.ts\"").unwrap(),
+            Some("line\nname.ts".into())
+        );
+        assert!(patch_path(b"\"b/unterminated").is_err());
     }
     #[test]
     fn match_only_overlapping_interface_sites() {
@@ -258,15 +395,21 @@ mod tests {
         run(&["init", "--template="]);
         fs::write(root.join("with space.ts"), "a\nb\nc\n").unwrap();
         fs::write(root.join("deleted.ts"), "gone\n").unwrap();
-        run(&["add", "--", "with space.ts", "deleted.ts"]);
+        fs::write(root.join("é.ts"), "u\nv\nw\n").unwrap();
+        run(&["add", "--", "with space.ts", "deleted.ts", "é.ts"]);
         run(&["commit", "-m", "fixture"]);
         fs::write(root.join("with space.ts"), "a\nB\nc\n").unwrap();
         run(&["add", "--", "with space.ts"]);
         fs::write(root.join("with space.ts"), "a\nB\nC\n").unwrap();
         fs::remove_file(root.join("deleted.ts")).unwrap();
         fs::write(root.join("new.ts"), "new\n").unwrap();
+        fs::write(root.join("é.ts"), "U\nv\nw\n").unwrap();
         let mut g = Graph::new("demo".into());
-        for (path, source) in [("with space.ts", "a\nB\nC\n"), ("new.ts", "new\n")] {
+        for (path, source) in [
+            ("with space.ts", "a\nB\nC\n"),
+            ("new.ts", "new\n"),
+            ("é.ts", "U\nv\nw\n"),
+        ] {
             g.source_revisions
                 .insert(path.into(), crate::model::source_revision(source));
         }
@@ -289,7 +432,15 @@ mod tests {
             ));
         }
         let lens = ChangeLens::load(&root, &g).unwrap();
-        assert_eq!(lens.files, 3);
+        assert_eq!(lens.files, 4);
+        assert_eq!(
+            lens.ranges_for(&Location {
+                path: "é.ts".into(),
+                line: 1,
+                end_line: 3
+            }),
+            vec![(1, 1)]
+        );
         assert_eq!(lens.unindexed, 1);
         assert_eq!(lens.matches.keys().copied().collect::<Vec<_>>(), ids[1..]);
         assert_eq!(
