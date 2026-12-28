@@ -472,7 +472,9 @@ impl Context<'_> {
             self.modules,
             self.graph,
         )?;
-        Some(PathBuf::from(&self.graph.nodes[id].location.as_ref()?.path))
+        Some(PathBuf::from(
+            &self.graph.nodes()[id].location.as_ref()?.path,
+        ))
     }
     fn local<'a>(&self, f: &'a Facts, name: &str, at: usize) -> Option<&'a Binding> {
         let mut matches = f

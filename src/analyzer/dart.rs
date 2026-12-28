@@ -481,9 +481,9 @@ fn find_class(graph: &Graph, module: Id, name: &str) -> Option<Id> {
         .outgoing(module, Relation::Contains)
         .into_iter()
         .filter(|&id| {
-            graph.nodes[id].kind == Kind::Symbol
-                && graph.nodes[id].name == name
-                && graph.nodes[id].symbol_kind == Some(super::SymbolKind::Class)
+            graph.nodes()[id].kind == Kind::Symbol
+                && graph.nodes()[id].name == name
+                && graph.nodes()[id].symbol_kind == Some(super::SymbolKind::Class)
         })
         .collect();
     if matches.len() == 1 {
@@ -510,13 +510,13 @@ pub(super) fn index(
             .entry_children(group)
             .into_iter()
             .filter(|&id| {
-                let node = &graph.nodes[id];
+                let node = &graph.nodes()[id];
                 node.location
                     .as_ref()
                     .is_some_and(|loc| Path::new(&loc.path) == path)
                     && graph
                         .entry_target(id)
-                        .is_some_and(|target| graph.nodes[target].name == "main")
+                        .is_some_and(|target| graph.nodes()[target].name == "main")
             })
             .collect();
         let [entry] = entries.as_slice() else {
@@ -556,7 +556,7 @@ pub(super) fn index(
                     let Some(module) = resolve(path, &import.uri, packages, modules) else {
                         continue;
                     };
-                    let Some(loc) = &graph.nodes[module].location else {
+                    let Some(loc) = &graph.nodes()[module].location else {
                         continue;
                     };
                     if facts
@@ -578,9 +578,9 @@ pub(super) fn index(
                 });
             }
         }
-        graph.nodes[*entry].name = format!("Flutter · main · {path_str}");
-        graph.nodes[*entry].detail = "Flutter runApp source candidate; local constructor/child links are syntactic, not a widget tree or runtime proof".into();
-        graph.nodes[*entry].evidence = evidence;
+        let location = graph.nodes()[*entry].location.clone();
+        graph.describe_entry(*entry, format!("Flutter · main · {path_str}"), "Flutter runApp source candidate; local constructor/child links are syntactic, not a widget tree or runtime proof".into(), location);
+        graph.set_entry_evidence(*entry, evidence);
         for target in targets {
             graph.link(*entry, target, Relation::Exposes);
         }

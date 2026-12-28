@@ -19,17 +19,17 @@ pub(super) struct InterfaceLens {
 }
 
 fn is_usage(graph: &Graph, id: Id) -> bool {
-    graph.nodes[id]
+    graph.nodes()[id]
         .site_role
         .is_some_and(crate::model::SiteRole::is_usage)
 }
 
 pub(super) fn interface_for(graph: &Graph, id: Id) -> Option<Id> {
-    match graph.nodes[id].kind {
+    match graph.nodes()[id].kind {
         Kind::Interface => Some(id),
         Kind::InterfaceSite => {
             let parent = graph.interface_parent(id);
-            (graph.nodes[parent].kind == Kind::Interface).then_some(parent)
+            (graph.nodes()[parent].kind == Kind::Interface).then_some(parent)
         }
         _ => None,
     }
@@ -62,7 +62,7 @@ impl InterfaceLens {
             .interface_children(self.anchor)
             .into_iter()
             .filter(|&id| {
-                graph.nodes[id].kind == Kind::InterfaceSite && is_usage(graph, id) == (side == 0)
+                graph.nodes()[id].kind == Kind::InterfaceSite && is_usage(graph, id) == (side == 0)
             })
             .collect()
     }
@@ -131,7 +131,7 @@ impl InterfaceLens {
                 let items: Vec<_> = sites
                     .iter()
                     .map(|&id| {
-                        let node = &graph.nodes[id];
+                        let node = &graph.nodes()[id];
                         let label = self.change_label(changes, id);
                         let mut spans = Vec::new();
                         if !label.is_empty() {
@@ -177,7 +177,7 @@ impl InterfaceLens {
                 }
             }
             if columns[2].width > 0 && columns[2].height > 0 {
-                let anchor = &graph.nodes[self.anchor];
+                let anchor = &graph.nodes()[self.anchor];
                 let mut center = vec![Line::styled(
                     anchor.name.clone(),
                     Style::default()
@@ -241,7 +241,7 @@ mod tests {
                     end_line: line,
                 }),
             );
-            graph.nodes[id].site_role = Some(role);
+            graph.set_site_role(id, role);
             graph.link(parent, id, Relation::Contains);
             id
         };
@@ -258,7 +258,7 @@ mod tests {
         lens.move_horizontal(-1);
         assert_eq!(lens.selected(&graph), Some(usage));
         assert_eq!(lens.change_label(Some(&changes), usage), "LINK");
-        assert_eq!(graph.nodes[usage].location.as_ref().unwrap().line, 42);
+        assert_eq!(graph.nodes()[usage].location.as_ref().unwrap().line, 42);
         assert_eq!(lens.sites(&graph, 0), vec![usage]);
         lens.cycle_item(&graph, 1);
         assert_eq!(lens.selected(&graph), Some(entry));

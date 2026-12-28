@@ -97,7 +97,7 @@ impl SelectionIdentity {
         }
     }
     fn resolve<'a>(&self, graph: &'a Graph) -> Option<&'a crate::model::Node> {
-        let mut candidates = graph.nodes.iter().filter(|node| {
+        let mut candidates = graph.nodes().iter().filter(|node| {
             node.kind == self.kind
                 && node.name == self.name
                 && self.group_detail.as_ref().is_none_or(|d| d == &node.detail)
@@ -208,7 +208,7 @@ impl App {
         if self.nav.view == View::Interfaces {
             return self.graph.interface_children(id);
         }
-        if self.graph.nodes[id].kind == Kind::EntryGroup {
+        if self.graph.nodes()[id].kind == Kind::EntryGroup {
             return self.graph.entry_children(id);
         }
         let Some(module) = self.graph.module_for(id) else {
@@ -225,7 +225,7 @@ impl App {
                         .outgoing(module, Relation::Contains)
                         .into_iter()
                         .filter(|&i| {
-                            matches!(self.graph.nodes[i].kind, Kind::Symbol | Kind::Module)
+                            matches!(self.graph.nodes()[i].kind, Kind::Symbol | Kind::Module)
                         })
                         .collect()
                 };
@@ -295,7 +295,7 @@ impl App {
         }
     }
     fn jump(&mut self, id: Id) {
-        let kind = self.graph.nodes[id].kind;
+        let kind = self.graph.nodes()[id].kind;
         if matches!(kind, Kind::Entrypoint | Kind::EntryGroup) {
             self.switch(View::Entrypoints);
             self.nav.scope = self.graph.entry_parent(id);
@@ -369,7 +369,7 @@ impl App {
         let children = match self.nav.view {
             View::Structure => self.graph.child_modules(id),
             View::Entrypoints => self.graph.entry_children(id),
-            View::Interfaces if self.graph.nodes[id].kind == Kind::InterfaceGroup => {
+            View::Interfaces if self.graph.nodes()[id].kind == Kind::InterfaceGroup => {
                 self.graph.interface_children(id)
             }
             View::Interfaces | View::Changes => vec![],
@@ -388,7 +388,7 @@ impl App {
         } else {
             self.selected()
         }
-        .map(|id| SelectionIdentity::of(&self.graph.nodes[id]));
+        .map(|id| SelectionIdentity::of(&self.graph.nodes()[id]));
         let start = Instant::now();
         match analyzer::index(&self.root) {
             Ok(g) => {
@@ -522,7 +522,7 @@ impl App {
         if self.nav.focus == Focus::Items
             && self.selected().is_some_and(|id| {
                 matches!(
-                    self.graph.nodes[id].kind,
+                    self.graph.nodes()[id].kind,
                     Kind::Module
                         | Kind::EntryGroup
                         | Kind::Entrypoint
@@ -797,7 +797,7 @@ impl App {
                 }
                 Editor => {
                     if let Some(id) = lens.selected(&self.graph)
-                        && self.graph.nodes[id].kind == Kind::InterfaceSite
+                        && self.graph.nodes()[id].kind == Kind::InterfaceSite
                     {
                         return Action::Editor(id);
                     }
@@ -919,12 +919,12 @@ impl App {
     }
 }
 fn open_editor(root: &Path, graph: &Graph, id: Id) -> Result<(), Box<dyn Error>> {
-    for e in &graph.nodes[id].evidence {
+    for e in &graph.nodes()[id].evidence {
         if !graph.source_is_current(&e.path, &fs::read_to_string(root.join(&e.path))?) {
             return Err("Configuration changed; press r before opening an editor".into());
         }
     }
-    let Some(loc) = &graph.nodes[id].location else {
+    let Some(loc) = &graph.nodes()[id].location else {
         return Err("No source location".into());
     };
     let editor = std::env::var("EDITOR")
@@ -1018,7 +1018,7 @@ mod tests {
                 end_line: 2,
             }),
         );
-        let identity = SelectionIdentity::of(&old.nodes[id]);
+        let identity = SelectionIdentity::of(&old.nodes()[id]);
         let mut new = Graph::new("demo".into());
         new.add(Kind::Symbol, "unrelated".into(), String::new(), None);
         let id = new.add(
@@ -1121,8 +1121,8 @@ mod tests {
                 end_line: 42,
             }),
         );
-        g.nodes[handler].site_role = Some(crate::model::SiteRole::Handler);
-        g.nodes[caller].site_role = Some(crate::model::SiteRole::Caller);
+        g.set_site_role(handler, crate::model::SiteRole::Handler);
+        g.set_site_role(caller, crate::model::SiteRole::Caller);
         g.link(ep, handler, Relation::Contains);
         g.link(ep, caller, Relation::Contains);
         let module = g.add(Kind::Module, "preload".into(), String::new(), None);

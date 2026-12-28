@@ -46,14 +46,14 @@ pub(super) fn initial_anchor(graph: &Graph) -> Option<Id> {
     }
     degree
         .into_iter()
-        .filter(|(id, _)| graph.nodes[*id].kind == Kind::Module)
+        .filter(|(id, _)| graph.nodes()[*id].kind == Kind::Module)
         .max_by_key(|(id, n)| (*n, std::cmp::Reverse(*id)))
         .map(|(id, _)| id)
         .or_else(|| graph.of_kind(Kind::Module).first().copied())
 }
 
 fn group_path(graph: &Graph, id: Id) -> String {
-    graph.nodes[id]
+    graph.nodes()[id]
         .location
         .as_ref()
         .map(|loc| loc.path.rsplit_once('/').map_or(".", |(parent, _)| parent))
@@ -90,7 +90,7 @@ impl GraphLens {
             groups.entry(group_path(graph, id)).or_default().push(id);
         }
         for ids in groups.values_mut() {
-            ids.sort_by_key(|&id| (&graph.nodes[id].name, id));
+            ids.sort_by_key(|&id| (&graph.nodes()[id].name, id));
         }
         groups
     }
@@ -244,7 +244,7 @@ impl GraphLens {
                 }
             }
             if columns[2].width > 0 && columns[2].height > 0 {
-                let anchor = &graph.nodes[self.anchor];
+                let anchor = &graph.nodes()[self.anchor];
                 let mut center =
                     vec![Line::raw(""); columns[2].height.saturating_sub(8) as usize / 2];
                 center.extend([
@@ -298,7 +298,7 @@ impl GraphLens {
                 }
                 Row::Module(id) => ListItem::new(Line::from(vec![
                     Span::styled("  └ ", Style::default().fg(Color::DarkGray)),
-                    Span::raw(graph.nodes[*id].name.clone()),
+                    Span::raw(graph.nodes()[*id].name.clone()),
                 ])),
             })
             .collect();

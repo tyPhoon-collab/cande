@@ -262,7 +262,9 @@ fn resolve(
                 graph
                     .outgoing(id, Relation::Contains)
                     .iter()
-                    .any(|&n| graph.nodes[n].kind == Kind::Symbol && graph.nodes[n].name == name)
+                    .any(|&n| {
+                        graph.nodes()[n].kind == Kind::Symbol && graph.nodes()[n].name == name
+                    })
                     .then_some(id)
             })
         }
@@ -385,7 +387,7 @@ pub fn index(root: &Path) -> Result<Graph, Box<dyn Error>> {
                 def.detail,
                 Some(loc.clone()),
             );
-            graph.nodes[s].symbol_kind = Some(def.kind);
+            graph.set_symbol_kind(s, def.kind);
             if let Some(name) = def.qualified_class {
                 classes.entry(name).or_default().push(s);
             }
@@ -443,13 +445,16 @@ pub fn index(root: &Path) -> Result<Graph, Box<dyn Error>> {
             if let Some(to) = target {
                 graph.link(from, to, Relation::Imports);
             } else {
-                graph.nodes[from].detail.push_str(&format!(
-                    "\nUnresolved syntax import: {}",
-                    match item {
-                        Import::Unresolved(ref reason) => reason.clone(),
-                        _ => format!("{item:?}"),
-                    }
-                ));
+                graph.append_module_detail(
+                    from,
+                    &format!(
+                        "\nUnresolved syntax import: {}",
+                        match item {
+                            Import::Unresolved(ref reason) => reason.clone(),
+                            _ => format!("{item:?}"),
+                        }
+                    ),
+                );
             }
         }
     }
@@ -480,16 +485,16 @@ mod tests {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/flutter-primary");
         let graph = index(&root).unwrap();
         let entry = graph
-            .nodes
+            .nodes()
             .iter()
             .find(|n| n.kind == Kind::Entrypoint && n.name.starts_with("Flutter ·"))
             .unwrap();
         let links = graph.outgoing(entry.id, Relation::Exposes);
         assert_eq!(links.len(), 2);
-        assert_eq!(graph.nodes[links[0]].name, "Wrapper");
+        assert_eq!(graph.nodes()[links[0]].name, "Wrapper");
         let module = graph.module_for(entry.id).unwrap();
         assert_eq!(
-            graph.nodes[module].location.as_ref().unwrap().path,
+            graph.nodes()[module].location.as_ref().unwrap().path,
             "main.dart"
         );
     }

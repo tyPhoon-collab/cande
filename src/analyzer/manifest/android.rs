@@ -84,7 +84,7 @@ fn expand(raw: &str, namespace: Option<&Evidence>) -> Option<String> {
 fn class_target(c: &Config<'_>, ctx: &Context<'_>, name: &str) -> Option<Id> {
     // Same manifest source set only. No guessing based on file or simple class name.
     unique(ctx.classes.get(name)?.iter().copied().filter(|&id| {
-        ctx.graph.nodes[id]
+        ctx.graph.nodes()[id]
             .location
             .as_ref()
             .is_some_and(|loc| Path::new(&loc.path).starts_with(c.dir()))

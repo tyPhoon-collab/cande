@@ -76,8 +76,8 @@ impl ProductMap {
         let mut children = BTreeMap::<Id, Vec<Id>>::new();
         for e in graph.edges() {
             if e.relation == Relation::Contains
-                && graph.nodes[e.to].kind == Kind::Module
-                && matches!(graph.nodes[e.from].kind, Kind::Product | Kind::Module)
+                && graph.nodes()[e.to].kind == Kind::Module
+                && matches!(graph.nodes()[e.from].kind, Kind::Product | Kind::Module)
             {
                 children.entry(e.from).or_default().push(e.to);
             }
@@ -103,7 +103,7 @@ impl ProductMap {
             ..Metric::default()
         };
         // Only source modules have a file location; directories aggregate their descendants.
-        if let Some(loc) = &graph.nodes[id].location {
+        if let Some(loc) = &graph.nodes()[id].location {
             metric.lines = loc.end_line.saturating_sub(loc.line).saturating_add(1);
             metric.files = 1;
             metric.changed = changes.and_then(|c| c.changed_line_count(loc));
@@ -125,7 +125,7 @@ impl ProductMap {
         ids.sort_by_key(|&id| {
             (
                 std::cmp::Reverse(self.metric(id).lines),
-                &graph.nodes[id].name,
+                &graph.nodes()[id].name,
                 id,
             )
         });
@@ -177,7 +177,7 @@ impl ProductMap {
             }
             let text = vec![
                 Line::styled(
-                    graph.nodes[id].name.clone(),
+                    graph.nodes()[id].name.clone(),
                     style.add_modifier(Modifier::BOLD),
                 ),
                 Line::styled(format!("{} lines", metric.lines), style),

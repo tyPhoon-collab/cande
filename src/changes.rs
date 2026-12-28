@@ -280,7 +280,7 @@ impl ChangeLens {
 }
 fn match_interfaces(graph: &Graph, lines: &BTreeMap<String, Lines>) -> BTreeMap<Id, Vec<Id>> {
     let touched = |id: Id| {
-        graph.nodes[id].location.as_ref().is_some_and(|loc| {
+        graph.nodes()[id].location.as_ref().is_some_and(|loc| {
             lines
                 .get(&loc.path)
                 .is_some_and(|ranges| ranges.overlaps(loc))
@@ -444,18 +444,18 @@ mod tests {
         assert_eq!(lens.unindexed, 1);
         assert_eq!(lens.matches.keys().copied().collect::<Vec<_>>(), ids[1..]);
         assert_eq!(
-            lens.ranges_for(g.nodes[ids[1]].location.as_ref().unwrap()),
+            lens.ranges_for(g.nodes()[ids[1]].location.as_ref().unwrap()),
             vec![(2, 2)]
         );
         fs::write(root.join("with space.ts"), "a\nX\nC\n").unwrap();
         let stale = ChangeLens::load(&root, &g).unwrap();
         assert_eq!(stale.stale, 1);
         assert_eq!(
-            stale.changed_line_count(g.nodes[ids[1]].location.as_ref().unwrap()),
+            stale.changed_line_count(g.nodes()[ids[1]].location.as_ref().unwrap()),
             None
         );
         assert_eq!(
-            stale.changed_line_count(g.nodes[ids[3]].location.as_ref().unwrap()),
+            stale.changed_line_count(g.nodes()[ids[3]].location.as_ref().unwrap()),
             Some(1)
         );
         assert_eq!(

@@ -43,7 +43,7 @@ impl App {
             let metric = self.product_map.metric(id);
             let total = self.product_map.metric(self.nav.scope).lines;
             let share = metric.lines as f64 / total.max(1) as f64 * 100.0;
-            lines.push(Line::raw(self.graph.nodes[id].name.clone()));
+            lines.push(Line::raw(self.graph.nodes()[id].name.clone()));
             lines.push(Line::raw(format!(
                 "{} lines · {} files",
                 metric.lines, metric.files
@@ -73,10 +73,10 @@ impl App {
             .graph
             .entry_children(0)
             .into_iter()
-            .filter(|&id| self.graph.nodes[id].name == crate::model::LAUNCH_GROUP_LABEL)
+            .filter(|&id| self.graph.nodes()[id].name == crate::model::LAUNCH_GROUP_LABEL)
             .collect();
         while let Some(id) = pending.pop() {
-            if self.graph.nodes[id].kind == Kind::Entrypoint {
+            if self.graph.nodes()[id].kind == Kind::Entrypoint {
                 launch_count += 1;
             } else {
                 pending.extend(self.graph.entry_children(id));
@@ -88,7 +88,7 @@ impl App {
         for id in self.graph.interface_children(0) {
             lines.push(Line::raw(format!(
                 "{}  {}",
-                self.graph.nodes[id].name,
+                self.graph.nodes()[id].name,
                 self.graph.interface_children(id).len()
             )));
         }
@@ -124,7 +124,7 @@ impl App {
         let mut path = Vec::new();
         let mut scope = self.nav.scope;
         while scope != 0 && path.len() < 64 {
-            path.push(self.graph.nodes[scope].name.clone());
+            path.push(self.graph.nodes()[scope].name.clone());
             scope = match self.nav.view {
                 View::Structure => self.graph.module_parent(scope),
                 View::Entrypoints => self.graph.entry_parent(scope),
@@ -133,17 +133,17 @@ impl App {
             };
         }
         path.reverse();
-        path.insert(0, self.graph.nodes[0].name.clone());
+        path.insert(0, self.graph.nodes()[0].name.clone());
         if self.nav.focus != Focus::Map
             && let Some(id) = self.left_id()
         {
-            path.push(self.graph.nodes[id].name.clone());
+            path.push(self.graph.nodes()[id].name.clone());
         }
         if self.nav.focus == Focus::Source
             && self.nav.detail_from_middle
             && let Some(id) = self.selected()
         {
-            path.push(self.graph.nodes[id].name.clone());
+            path.push(self.graph.nodes()[id].name.clone());
         }
         format!("cande / {}", path.join(" / "))
     }
@@ -285,7 +285,7 @@ impl App {
         } else if self.at_product_overview() {
             let name = self
                 .left_id()
-                .map_or("—", |id| self.graph.nodes[id].name.as_str());
+                .map_or("—", |id| self.graph.nodes()[id].name.as_str());
             format!(
                 "{name} selected · {} total lines · area=lines · color=edits · {:.0?}",
                 self.product_map.metric(self.nav.scope).lines,
@@ -391,7 +391,7 @@ impl App {
                 View::Interfaces if self.nav.scope == 0 => "Interface protocols",
                 View::Entrypoints if self.nav.scope == 0 => "Entry categories",
                 View::Structure if self.nav.scope == 0 => "Modules",
-                _ => self.graph.nodes[self.nav.scope].name.as_str(),
+                _ => self.graph.nodes()[self.nav.scope].name.as_str(),
             };
             let related_title = match self.nav.mode {
                 Mode::DependsOn => "Depends on",
@@ -473,7 +473,7 @@ impl App {
         let items: Vec<_> = ids
             .iter()
             .map(|&i| {
-                let node = &self.graph.nodes[i];
+                let node = &self.graph.nodes()[i];
                 let tag = match node.kind {
                     Kind::Module => "mod",
                     Kind::Symbol => "sym",

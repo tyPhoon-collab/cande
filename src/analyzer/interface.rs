@@ -138,13 +138,16 @@ pub(super) fn index(
         }
         let loc = r.sites.first().map(|s| s.location.clone());
         let id = graph.add(Kind::Interface, r.title, detail, loc);
-        graph.nodes[id].interface = Some(InterfaceInfo {
-            protocol: r.protocol.into(),
-            endpoint: r.endpoint,
-            input: r.input,
-            output: r.output,
-            confidence: r.confidence,
-        });
+        graph.set_interface_info(
+            id,
+            InterfaceInfo {
+                protocol: r.protocol.into(),
+                endpoint: r.endpoint,
+                input: r.input,
+                output: r.output,
+                confidence: r.confidence,
+            },
+        );
         graph.link(group, id, Relation::Contains);
         for s in r.sites {
             let module = modules.get(Path::new(&s.location.path)).copied();
@@ -158,7 +161,7 @@ pub(super) fn index(
                     .to_string_lossy()
             );
             let site = graph.add(Kind::InterfaceSite, title, s.detail, Some(s.location));
-            graph.nodes[site].site_role = Some(s.role);
+            graph.set_site_role(site, s.role);
             graph.link(id, site, Relation::Contains);
             if let Some(module) = module {
                 graph.link(site, module, Relation::DefinedIn);

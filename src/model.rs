@@ -123,7 +123,8 @@ pub struct Edge {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Graph {
-    pub nodes: Vec<Node>,
+    // Node IDs are append-only indices; callers cannot reorder or mutate them.
+    nodes: Vec<Node>,
     edges: BTreeSet<Edge>,
     #[serde(skip)]
     outgoing: BTreeMap<(Id, Relation), BTreeSet<Id>>,
@@ -193,6 +194,46 @@ impl Graph {
                 .or_default()
                 .insert(from);
         }
+    }
+    pub fn nodes(&self) -> &[Node] {
+        &self.nodes
+    }
+    pub fn set_symbol_kind(&mut self, id: Id, kind: SymbolKind) {
+        assert_eq!(self.nodes[id].kind, Kind::Symbol);
+        self.nodes[id].symbol_kind = Some(kind);
+    }
+    pub fn set_site_role(&mut self, id: Id, role: SiteRole) {
+        assert_eq!(self.nodes[id].kind, Kind::InterfaceSite);
+        self.nodes[id].site_role = Some(role);
+    }
+    pub fn set_interface_info(&mut self, id: Id, info: InterfaceInfo) {
+        assert_eq!(self.nodes[id].kind, Kind::Interface);
+        self.nodes[id].interface = Some(info);
+    }
+    pub fn describe_entry(
+        &mut self,
+        id: Id,
+        name: String,
+        detail: String,
+        location: Option<Location>,
+    ) {
+        let node = &mut self.nodes[id];
+        assert_eq!(node.kind, Kind::Entrypoint);
+        node.name = name;
+        node.detail = detail;
+        node.location = location;
+    }
+    pub fn set_entry_evidence(&mut self, id: Id, evidence: Vec<Evidence>) {
+        assert_eq!(self.nodes[id].kind, Kind::Entrypoint);
+        self.nodes[id].evidence = evidence;
+    }
+    pub fn describe_entry_group(&mut self, id: Id, detail: String) {
+        assert_eq!(self.nodes[id].kind, Kind::EntryGroup);
+        self.nodes[id].detail = detail;
+    }
+    pub fn append_module_detail(&mut self, id: Id, detail: &str) {
+        assert_eq!(self.nodes[id].kind, Kind::Module);
+        self.nodes[id].detail.push_str(detail);
     }
     pub fn edges(&self) -> &BTreeSet<Edge> {
         &self.edges

@@ -42,7 +42,7 @@ impl App {
             return lens.selected(&self.graph);
         }
         let id = self.selected()?;
-        if self.nav.view == View::Changes && self.graph.nodes[id].kind == Kind::Interface {
+        if self.nav.view == View::Changes && self.graph.nodes()[id].kind == Kind::Interface {
             return self
                 .changes
                 .as_ref()?
@@ -77,7 +77,7 @@ impl App {
             }
             return vec![Line::from("No matching source modules.")];
         };
-        let node = &self.graph.nodes[id];
+        let node = &self.graph.nodes()[id];
         let mut sources = PreviewSources::new(&self.root, &self.graph);
         let map_preview = self.nav.interface_lens.is_some() && self.nav.graph_lens.is_none();
         let mut lines = vec![
@@ -126,7 +126,7 @@ impl App {
             if let Some(entry) = self.left_id() {
                 lines.push(Line::from(format!(
                     "Interface: {}",
-                    self.graph.nodes[entry].name
+                    self.graph.nodes()[entry].name
                 )));
             }
             lines.push(Line::from(

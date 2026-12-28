@@ -231,17 +231,16 @@ pub(super) fn resolve(
         // A package may expose a symbol or a submodule. Prefer a known
         // symbol, otherwise a uniquely identified local child is a candidate.
         if let Some(id) = base_id {
-            let node = &graph.nodes[id];
+            let node = &graph.nodes()[id];
             let is_package = node.location.as_ref().is_some_and(|l| {
                 Path::new(&l.path)
                     .file_name()
                     .is_some_and(|x| x == "__init__.py")
             });
             if !is_package
-                || graph
-                    .outgoing(id, Relation::Contains)
-                    .iter()
-                    .any(|&n| graph.nodes[n].kind == Kind::Symbol && graph.nodes[n].name == name)
+                || graph.outgoing(id, Relation::Contains).iter().any(|&n| {
+                    graph.nodes()[n].kind == Kind::Symbol && graph.nodes()[n].name == name
+                })
             {
                 return Some(id);
             }

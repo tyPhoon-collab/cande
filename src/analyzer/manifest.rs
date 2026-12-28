@@ -125,7 +125,7 @@ fn symbol(ctx: &Context<'_>, module: Id, name: &str) -> Option<Id> {
             .outgoing(module, Relation::Contains)
             .into_iter()
             .filter(|&i| {
-                ctx.graph.nodes[i].kind == Kind::Symbol && ctx.graph.nodes[i].name == name
+                ctx.graph.nodes()[i].kind == Kind::Symbol && ctx.graph.nodes()[i].name == name
             }),
     )
 }
@@ -585,7 +585,7 @@ pub(super) fn index(
         // open its real manifest location instead of inventing a source path.
         let loc = c
             .target
-            .and_then(|i| graph.nodes[i].location.clone())
+            .and_then(|i| graph.nodes()[i].location.clone())
             .or_else(|| {
                 c.evidence.first().map(|e| Location {
                     path: e.path.clone(),
@@ -604,25 +604,25 @@ pub(super) fn index(
             Some(_) => "Resolved local source candidate",
             None => "Unresolved source; showing declaration",
         };
-        graph.nodes[category].detail =
-            "Configuration-backed and syntax-only entry candidates; not proof of execution.".into();
+        graph.describe_entry_group(
+            category,
+            "Configuration-backed and syntax-only entry candidates; not proof of execution.".into(),
+        );
         // Prefer manifest evidence over the redundant syntax-only entry for
         // the exact same symbol; preserve distinct named manifest targets.
         let existing = c.target.and_then(|target| {
             graph.entry_children(category).into_iter().find(|&id| {
-                graph.nodes[id].evidence.is_empty() && graph.entry_target(id) == Some(target)
+                graph.nodes()[id].evidence.is_empty() && graph.entry_target(id) == Some(target)
             })
         });
         let detail = format!("{} · {resolution}", c.detail);
         let id = if let Some(id) = existing {
-            graph.nodes[id].name = c.title;
-            graph.nodes[id].detail = detail;
-            graph.nodes[id].location = loc;
+            graph.describe_entry(id, c.title, detail, loc);
             id
         } else {
             graph.add(Kind::Entrypoint, c.title, detail, loc)
         };
-        graph.nodes[id].evidence = c.evidence;
+        graph.set_entry_evidence(id, c.evidence);
         graph.link(category, id, Relation::Contains);
         if let Some(target) = c.target {
             graph.set_entry_target(id, target);
