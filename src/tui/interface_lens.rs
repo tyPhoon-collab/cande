@@ -77,10 +77,30 @@ impl InterfaceLens {
     pub(super) fn move_horizontal(&mut self, delta: i32) {
         self.focus = (self.focus as i32 + delta).clamp(0, 2) as usize;
     }
+    pub(super) fn cycle_item(&mut self, graph: &Graph, delta: i32) {
+        let [left, right] = [self.sites(graph, 0).len(), self.sites(graph, 1).len()];
+        let total = left + 1 + right;
+        let index = match self.focus {
+            0 if left > 0 => self.selected[0].min(left - 1),
+            2 if right > 0 => left + 1 + self.selected[1].min(right - 1),
+            _ => left,
+        };
+        let next = ((index as i64 + i64::from(delta)).rem_euclid(total as i64)) as usize;
+        if next < left {
+            self.focus = 0;
+            self.selected[0] = next;
+        } else if next == left {
+            self.focus = 1;
+        } else {
+            self.focus = 2;
+            self.selected[1] = next - left - 1;
+        }
+    }
     pub(super) fn move_vertical(&mut self, graph: &Graph, delta: i32) {
         if self.focus != 1 {
             let side = self.focus / 2;
-            self.selected[side] = (self.selected[side] as i32 + delta)
+            self.selected[side] = (self.selected[side] as i32)
+                .saturating_add(delta)
                 .clamp(0, self.sites(graph, side).len().saturating_sub(1) as i32)
                 as usize;
         }
@@ -241,6 +261,15 @@ mod tests {
         assert_eq!(lens.change_label(Some(&changes), usage), "LINK");
         assert_eq!(graph.nodes[usage].location.as_ref().unwrap().line, 42);
         assert_eq!(lens.sites(&graph, 0), vec![usage]);
+        lens.cycle_item(&graph, 1);
+        assert_eq!(lens.selected(&graph), Some(entry));
+        lens.cycle_item(&graph, 1);
+        assert_eq!(lens.selected(&graph), Some(handler));
+        lens.cycle_item(&graph, 1);
+        assert_eq!(lens.selected(&graph), Some(usage));
+        lens.cycle_item(&graph, -1);
+        assert_eq!(lens.selected(&graph), Some(handler));
+
         let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
         t.draw(|f| {
             lens.draw(

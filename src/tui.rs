@@ -1,5 +1,7 @@
 mod graph_lens;
 mod interface_lens;
+mod keys;
+use keys::Cmd;
 mod product_map;
 mod workspace;
 use graph_lens::GraphLens;
@@ -56,6 +58,21 @@ enum Action {
     Editor(Id),
 }
 
+struct Navigation {
+    view: View,
+    mode: Mode,
+    left: usize,
+    middle: usize,
+    focus: usize,
+    scope: Id,
+    scroll: u16,
+    detail_from_middle: bool,
+    flip_inspector: bool,
+    graph_lens: Option<GraphLens>,
+    interface_lens: Option<InterfaceLens>,
+    lens_source: bool,
+}
+
 struct App {
     root: PathBuf,
     graph: Graph,
@@ -80,6 +97,15 @@ struct App {
     map_tiles: RefCell<Vec<(Id, Rect)>>,
     inspector_only: Cell<bool>,
     lens_source: bool,
+    trail: Vec<(Navigation, (View, Id, usize))>,
+    help_open: bool,
+    help_scroll: u16,
+    help_page: Cell<u16>,
+    help_max: Cell<u16>,
+    page_rows: Cell<u16>,
+    search_page: Cell<u16>,
+    scroll_page: Cell<u16>,
+    scroll_max: Cell<u16>,
 }
 impl App {
     fn new(root: PathBuf, graph: Graph, elapsed: Duration) -> Self {
@@ -108,6 +134,15 @@ impl App {
             map_tiles: RefCell::new(Vec::new()),
             inspector_only: Cell::new(false),
             lens_source: false,
+            trail: Vec::new(),
+            help_open: false,
+            help_scroll: 0,
+            help_page: Cell::new(1),
+            help_max: Cell::new(0),
+            page_rows: Cell::new(1),
+            search_page: Cell::new(1),
+            scroll_page: Cell::new(1),
+            scroll_max: Cell::new(0),
         }
     }
     fn left_nodes(&self) -> Vec<Id> {
@@ -207,6 +242,8 @@ impl App {
     }
     fn switch(&mut self, view: View) {
         self.view = view;
+        self.graph_lens = None;
+        self.interface_lens = None;
         self.flip_inspector = false;
         self.lens_source = false;
         self.map_tiles.borrow_mut().clear();
@@ -267,6 +304,52 @@ impl App {
                 }
             }
         }
+    }
+    fn remembered_jump(&mut self, id: Id) {
+        let from = Navigation {
+            view: self.view,
+            mode: self.mode,
+            left: self.left,
+            middle: self.middle,
+            focus: self.focus,
+            scope: self.scope,
+            scroll: self.scroll,
+            detail_from_middle: self.detail_from_middle,
+            flip_inspector: self.flip_inspector,
+            graph_lens: self.graph_lens.take(),
+            interface_lens: self.interface_lens.take(),
+            lens_source: self.lens_source,
+        };
+        self.jump(id);
+        // Keep a bounded history of explicit jumps, not every cursor movement.
+        if self.trail.len() == 128 {
+            self.trail.remove(0);
+        }
+        self.trail.push((from, (self.view, self.scope, self.focus)));
+    }
+    fn restore_jump(&mut self) -> bool {
+        if !self
+            .trail
+            .last()
+            .is_some_and(|(_, landing)| *landing == (self.view, self.scope, self.focus))
+        {
+            return false;
+        }
+        let (from, _) = self.trail.pop().unwrap();
+        self.view = from.view;
+        self.mode = from.mode;
+        self.left = from.left;
+        self.middle = from.middle;
+        self.focus = from.focus;
+        self.scope = from.scope;
+        self.scroll = from.scroll;
+        self.detail_from_middle = from.detail_from_middle;
+        self.flip_inspector = from.flip_inspector;
+        self.graph_lens = from.graph_lens;
+        self.interface_lens = from.interface_lens;
+        self.lens_source = from.lens_source;
+        self.map_tiles.borrow_mut().clear();
+        true
     }
     fn dive(&mut self) -> bool {
         if self.focus != 0 {
@@ -370,7 +453,7 @@ impl App {
                 product_map::neighbor(&tiles, selected, direction)
             } else {
                 // A rounded-away tile has no geometric position. Recover to
-                // the closest visible item in size order; n/p reaches all.
+                // the closest visible item in size order; Tab reaches all.
                 ids.iter()
                     .enumerate()
                     .filter(|(_, id)| tiles.iter().any(|(tile, _)| tile == *id))
@@ -384,6 +467,9 @@ impl App {
         }
     }
     fn back(&mut self) {
+        if self.restore_jump() {
+            return;
+        }
         self.flip_inspector = false;
         match self.focus {
             2 => {
@@ -438,88 +524,227 @@ impl App {
                 )
             })
         {
-            self.jump(self.selected().unwrap());
+            self.remembered_jump(self.selected().unwrap());
             return;
         }
         self.detail_from_middle = self.focus == 1;
         self.focus = 2;
         self.scroll = 0;
     }
+    fn cycle_view(&mut self, delta: i32) {
+        self.trail.clear();
+        let views = [
+            View::Structure,
+            View::Entrypoints,
+            View::Interfaces,
+            View::Changes,
+        ];
+        let index = views.iter().position(|&v| v == self.view).unwrap() as i32;
+        self.switch(views[(index + delta).rem_euclid(4) as usize]);
+    }
+    fn cycle_item(index: &mut usize, len: usize, delta: i32) {
+        if len > 0 {
+            *index = ((*index as i64 + i64::from(delta)).rem_euclid(len as i64)) as usize;
+        }
+    }
+    fn scroll_by(&mut self, delta: i32) {
+        self.scroll = (i32::from(self.scroll.min(self.scroll_max.get())) + delta)
+            .clamp(0, i32::from(self.scroll_max.get())) as u16;
+    }
+    fn scroll_command(&mut self, cmd: Cmd) {
+        match cmd {
+            Cmd::Up => self.scroll_by(-1),
+            Cmd::Down => self.scroll_by(1),
+            Cmd::PageUp => self.scroll_by(-i32::from(self.scroll_page.get())),
+            Cmd::PageDown => self.scroll_by(i32::from(self.scroll_page.get())),
+            Cmd::Home => self.scroll = 0,
+            Cmd::End => self.scroll = self.scroll_max.get(),
+            _ => {}
+        }
+    }
+    fn search_key(&mut self, key: KeyEvent, cmd: Option<Cmd>) {
+        let Some(query) = self.search.as_mut() else {
+            return;
+        };
+        if keys::accepts_text(key)
+            && let KeyCode::Char(c) = key.code
+        {
+            if !c.is_control() {
+                query.push(c);
+                self.search_idx = 0;
+            }
+            return;
+        }
+        let len = self.graph.search(query).len();
+        let ctrl_step = if key.modifiers == KeyModifiers::CONTROL {
+            match key.code {
+                KeyCode::Char('n') => Some(Cmd::Down),
+                KeyCode::Char('p') => Some(Cmd::Up),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        match ctrl_step.or(cmd) {
+            Some(Cmd::Close) => self.search = None,
+            Some(Cmd::Open) => {
+                if let Some(&id) = self.graph.search(query).get(self.search_idx) {
+                    self.remembered_jump(id);
+                }
+                self.search = None;
+            }
+            Some(Cmd::Down | Cmd::Next) => Self::shift(&mut self.search_idx, len, 1),
+            Some(Cmd::Up | Cmd::Prev) => Self::shift(&mut self.search_idx, len, -1),
+            Some(Cmd::PageDown) => {
+                Self::shift(&mut self.search_idx, len, i32::from(self.search_page.get()))
+            }
+            Some(Cmd::PageUp) => Self::shift(
+                &mut self.search_idx,
+                len,
+                -i32::from(self.search_page.get()),
+            ),
+            Some(Cmd::Home) => self.search_idx = 0,
+            Some(Cmd::End) => self.search_idx = len.saturating_sub(1),
+            Some(Cmd::Back) => {
+                query.pop();
+                self.search_idx = 0;
+            }
+            _ => {}
+        }
+    }
     fn key(&mut self, key: KeyEvent) -> Action {
-        if key.kind != KeyEventKind::Press {
+        if key.kind == KeyEventKind::Release {
             return Action::None;
         }
-        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+        let cmd = keys::decode(key);
+        if cmd == Some(Cmd::Quit) && key.modifiers == KeyModifiers::CONTROL {
             return Action::Quit;
         }
+        if self.help_open {
+            match cmd {
+                Some(Cmd::Quit) => return Action::Quit,
+                Some(Cmd::Close | Cmd::Back | Cmd::Help) => self.help_open = false,
+                Some(Cmd::Up) => self.help_scroll = self.help_scroll.saturating_sub(1),
+                Some(Cmd::Down) => {
+                    self.help_scroll = self.help_scroll.saturating_add(1).min(self.help_max.get())
+                }
+                Some(Cmd::PageUp) => {
+                    self.help_scroll = self.help_scroll.saturating_sub(self.help_page.get())
+                }
+                Some(Cmd::PageDown) => {
+                    self.help_scroll = self
+                        .help_scroll
+                        .saturating_add(self.help_page.get())
+                        .min(self.help_max.get())
+                }
+                Some(Cmd::Home) => self.help_scroll = 0,
+                Some(Cmd::End) => self.help_scroll = self.help_max.get(),
+                _ => {}
+            }
+            return Action::None;
+        }
+        // A printable question mark is search text, not a help shortcut.
+        if cmd == Some(Cmd::Help) && (self.search.is_none() || key.code == KeyCode::F(1)) {
+            self.help_open = true;
+            self.help_scroll = 0;
+            return Action::None;
+        }
+        if self.search.is_some() {
+            self.search_key(key, cmd);
+            return Action::None;
+        }
+        let Some(cmd) = cmd else { return Action::None };
+        use Cmd::*;
         self.status.clear();
-        if self.search.is_none() {
-            if let Some(view) = match key.code {
-                KeyCode::Char('1') => Some(View::Structure),
-                KeyCode::Char('2') => Some(View::Entrypoints),
-                KeyCode::Char('3') => Some(View::Interfaces),
-                KeyCode::Char('4') => Some(View::Changes),
-                _ => None,
-            } {
+        match cmd {
+            Quit => return Action::Quit,
+            Map | Entry | Interfaces | Changes => {
+                self.trail.clear();
+                self.switch(match cmd {
+                    Map => View::Structure,
+                    Entry => View::Entrypoints,
+                    Interfaces => View::Interfaces,
+                    _ => View::Changes,
+                });
+            }
+            NextView => self.cycle_view(1),
+            PrevView => self.cycle_view(-1),
+            Search => {
+                self.search = Some(String::new());
+                self.search_idx = 0;
+            }
+            Refresh => {
+                self.trail.clear();
+                self.lens_source = false;
                 self.graph_lens = None;
                 self.interface_lens = None;
-                self.switch(view);
-                return Action::None;
+                self.refresh();
             }
-            if self.lens_source {
-                match key.code {
-                    KeyCode::Char('q') => return Action::Quit,
-                    KeyCode::Esc | KeyCode::Backspace | KeyCode::Char('i' | 'g') => {
-                        self.lens_source = false;
-                        self.scroll = 0;
-                    }
-                    KeyCode::Char('j') | KeyCode::Down => {
-                        self.scroll = self.scroll.saturating_add(1)
-                    }
-                    KeyCode::Char('k') | KeyCode::Up => self.scroll = self.scroll.saturating_sub(1),
-                    KeyCode::PageDown => self.scroll = self.scroll.saturating_add(5),
-                    KeyCode::PageUp => self.scroll = self.scroll.saturating_sub(5),
-                    KeyCode::Char('e') => {
-                        if let Some(id) = self.preview_target() {
-                            return Action::Editor(id);
-                        }
-                    }
-                    KeyCode::Char('r') => {
-                        self.lens_source = false;
-                        self.graph_lens = None;
-                        self.interface_lens = None;
-                        self.refresh();
-                    }
-                    _ => {}
-                }
-                return Action::None;
-            }
-            if key.code == KeyCode::Char('i') {
-                self.flip_inspector = !self.flip_inspector;
-                return Action::None;
-            }
-            if key.code == KeyCode::Esc && self.inspector_only.get() {
-                self.flip_inspector = false;
-                return Action::None;
-            }
+            _ => return self.navigate(cmd),
         }
+        Action::None
+    }
+    fn navigate(&mut self, cmd: Cmd) -> Action {
+        use Cmd::*;
+        if self.lens_source {
+            match cmd {
+                Back | Close | Inspector | Graph => {
+                    self.lens_source = false;
+                    self.scroll = 0;
+                }
+                Editor => {
+                    if let Some(id) = self.preview_target() {
+                        return Action::Editor(id);
+                    }
+                }
+                _ => self.scroll_command(cmd),
+            }
+            return Action::None;
+        }
+        if cmd == Inspector && self.focus != 2 {
+            self.flip_inspector = !self.flip_inspector;
+            self.scroll = 0;
+            return Action::None;
+        }
+        if matches!(cmd, Close | Back) && self.inspector_only.get() {
+            self.flip_inspector = false;
+            self.scroll = 0;
+            return Action::None;
+        }
+        // On a compact inspector, page keys operate on its actual content.
+        if self.inspector_only.get()
+            && (self.graph_lens.is_some()
+                || self.interface_lens.is_some()
+                || self.at_product_overview())
+            && matches!(cmd, Up | Down | PageUp | PageDown | Home | End)
+        {
+            self.scroll_command(cmd);
+            return Action::None;
+        }
+        let page = i32::from(self.page_rows.get());
         if let Some(lens) = self.graph_lens.as_mut() {
-            match key.code {
-                KeyCode::Char('q') => return Action::Quit,
-                KeyCode::Char('g') | KeyCode::Esc => {
+            match cmd {
+                Graph | Close => {
                     self.graph_lens = None;
                     self.flip_inspector = false;
                 }
-                KeyCode::Char('r') => {
-                    self.graph_lens = None;
-                    self.interface_lens = None;
-                    self.refresh();
+                Back => {
+                    if !lens.back() {
+                        self.graph_lens = None;
+                    }
+                    self.flip_inspector = false;
                 }
-                KeyCode::Char('h') | KeyCode::Left => lens.move_horizontal(-1),
-                KeyCode::Char('l') | KeyCode::Right => lens.move_horizontal(1),
-                KeyCode::Char('j') | KeyCode::Down => lens.move_vertical(&self.graph, 1),
-                KeyCode::Char('k') | KeyCode::Up => lens.move_vertical(&self.graph, -1),
-                KeyCode::Enter => {
+                Left => lens.move_horizontal(-1),
+                Right => lens.move_horizontal(1),
+                Up => lens.move_vertical(&self.graph, -1),
+                Down => lens.move_vertical(&self.graph, 1),
+                Next => lens.cycle_item(&self.graph, 1),
+                Prev => lens.cycle_item(&self.graph, -1),
+                PageUp => lens.move_vertical(&self.graph, -page),
+                PageDown => lens.move_vertical(&self.graph, page),
+                Home => lens.move_vertical(&self.graph, -i32::MAX),
+                End => lens.move_vertical(&self.graph, i32::MAX),
+                Open => {
                     if lens.at_center() {
                         self.lens_source = true;
                     } else {
@@ -527,24 +752,10 @@ impl App {
                     }
                     self.flip_inspector = false;
                 }
-                KeyCode::Backspace => {
-                    if !lens.back() {
-                        self.graph_lens = None;
-                    }
-                    self.flip_inspector = false;
-                }
-                KeyCode::Char('e') => {
+                Editor => {
                     if let Some(id) = lens.selected_module(&self.graph) {
                         return Action::Editor(id);
                     }
-                }
-                KeyCode::PageDown => {
-                    self.scroll = self.scroll.saturating_add(5);
-                    return Action::None;
-                }
-                KeyCode::PageUp => {
-                    self.scroll = self.scroll.saturating_sub(5);
-                    return Action::None;
                 }
                 _ => {}
             }
@@ -552,34 +763,35 @@ impl App {
             return Action::None;
         }
         if let Some(lens) = self.interface_lens.as_mut() {
-            match key.code {
-                KeyCode::Char('q') => return Action::Quit,
-                KeyCode::Char('g') | KeyCode::Esc | KeyCode::Backspace => {
+            match cmd {
+                Graph | Close | Back => {
                     self.interface_lens = None;
                     self.flip_inspector = false;
                 }
-                KeyCode::Char('r') => {
-                    self.interface_lens = None;
-                    self.refresh();
-                }
-                KeyCode::Char('h') | KeyCode::Left => lens.move_horizontal(-1),
-                KeyCode::Char('l') | KeyCode::Right => lens.move_horizontal(1),
-                KeyCode::Char('j') | KeyCode::Down => lens.move_vertical(&self.graph, 1),
-                KeyCode::Char('k') | KeyCode::Up => lens.move_vertical(&self.graph, -1),
-                KeyCode::Enter => {
+                Left => lens.move_horizontal(-1),
+                Right => lens.move_horizontal(1),
+                Up => lens.move_vertical(&self.graph, -1),
+                Down => lens.move_vertical(&self.graph, 1),
+                Next => lens.cycle_item(&self.graph, 1),
+                Prev => lens.cycle_item(&self.graph, -1),
+                PageUp => lens.move_vertical(&self.graph, -page),
+                PageDown => lens.move_vertical(&self.graph, page),
+                Home => lens.move_vertical(&self.graph, -i32::MAX),
+                End => lens.move_vertical(&self.graph, i32::MAX),
+                Open => {
                     if lens.selected(&self.graph).is_some() {
                         self.lens_source = true;
                         self.flip_inspector = false;
                     }
                 }
-                KeyCode::Char('e') => {
+                Editor => {
                     if let Some(id) = lens.selected(&self.graph)
                         && self.graph.nodes[id].kind == Kind::InterfaceSite
                     {
                         return Action::Editor(id);
                     }
                 }
-                KeyCode::Char('m') => {
+                Imports => {
                     if let Some(module) = lens
                         .selected(&self.graph)
                         .and_then(|id| self.graph.module_for(id))
@@ -587,122 +799,64 @@ impl App {
                         self.graph_lens = Some(GraphLens::new(module));
                     }
                 }
-                KeyCode::PageDown => {
-                    self.scroll = self.scroll.saturating_add(5);
-                    return Action::None;
-                }
-                KeyCode::PageUp => {
-                    self.scroll = self.scroll.saturating_sub(5);
-                    return Action::None;
-                }
                 _ => {}
             }
             self.scroll = 0;
             return Action::None;
         }
-        if let Some(query) = self.search.as_mut() {
-            match key.code {
-                KeyCode::Esc => {
-                    self.search = None;
-                }
-                KeyCode::Enter => {
-                    let hits = self.graph.search(query);
-                    if let Some(&id) = hits.get(self.search_idx) {
-                        self.jump(id);
-                    }
-                    self.search = None;
-                }
-                KeyCode::Down => {
-                    Self::shift(&mut self.search_idx, self.graph.search(query).len(), 1)
-                }
-                KeyCode::Up => {
-                    Self::shift(&mut self.search_idx, self.graph.search(query).len(), -1)
-                }
-                KeyCode::Backspace => {
-                    query.pop();
-                    self.search_idx = 0;
-                }
-                KeyCode::Char(c) => {
-                    query.push(c);
-                    self.search_idx = 0;
-                }
+        if self.at_product_overview()
+            && let Some(direction) = match cmd {
+                Left => Some(MapDirection::Left),
+                Right => Some(MapDirection::Right),
+                Up => Some(MapDirection::Up),
+                Down => Some(MapDirection::Down),
+                _ => None,
+            }
+        {
+            self.move_map(direction);
+            return Action::None;
+        }
+        if matches!(
+            cmd,
+            Next | Prev | PageUp | PageDown | Home | End | Up | Down
+        ) {
+            if self.focus == 2 {
+                self.scroll_command(cmd);
+                return Action::None;
+            }
+            let (len, index) = if self.focus == 0 {
+                (self.left_nodes().len(), &mut self.left)
+            } else {
+                (self.middle_nodes().len(), &mut self.middle)
+            };
+            match cmd {
+                Next => Self::cycle_item(index, len, 1),
+                Prev => Self::cycle_item(index, len, -1),
+                PageUp => Self::shift(index, len, -page),
+                PageDown => Self::shift(index, len, page),
+                Home => *index = 0,
+                End => *index = len.saturating_sub(1),
+                Up => Self::shift(index, len, -1),
+                Down => Self::shift(index, len, 1),
                 _ => {}
+            }
+            if self.focus == 0 {
+                self.reset_detail();
+            } else {
+                self.scroll = 0;
             }
             return Action::None;
         }
-        if self.at_product_overview() {
-            if let Some(direction) = match key.code {
-                KeyCode::Char('h') | KeyCode::Left => Some(MapDirection::Left),
-                KeyCode::Char('l') | KeyCode::Right => Some(MapDirection::Right),
-                KeyCode::Char('k') | KeyCode::Up => Some(MapDirection::Up),
-                KeyCode::Char('j') | KeyCode::Down => Some(MapDirection::Down),
-                _ => None,
-            } {
-                self.move_map(direction);
-                return Action::None;
-            }
-            if matches!(key.code, KeyCode::Char('n' | 'p')) {
-                let len = self.left_nodes().len();
-                Self::shift(
-                    &mut self.left,
-                    len,
-                    if key.code == KeyCode::Char('n') {
-                        1
-                    } else {
-                        -1
-                    },
-                );
-                self.reset_detail();
-                return Action::None;
-            }
-        }
-        match key.code {
-            KeyCode::Char('q') => return Action::Quit,
-            KeyCode::Backspace => self.back(),
-            KeyCode::Esc => {
+        match cmd {
+            Back => self.back(),
+            Close => {
                 if self.focus != 0 {
                     self.back();
                 }
             }
-            KeyCode::Tab => self.switch(match self.view {
-                View::Structure => View::Entrypoints,
-                View::Entrypoints => View::Interfaces,
-                View::Interfaces => View::Changes,
-                View::Changes => View::Structure,
-            }),
-            KeyCode::Char('/') => {
-                self.search = Some(String::new());
-                self.search_idx = 0;
-            }
-            KeyCode::Char('j') | KeyCode::Down => match self.focus {
-                0 => {
-                    let len = self.left_nodes().len();
-                    Self::shift(&mut self.left, len, 1);
-                    self.reset_detail();
-                }
-                1 => {
-                    let len = self.middle_nodes().len();
-                    Self::shift(&mut self.middle, len, 1);
-                    self.scroll = 0;
-                }
-                _ => self.scroll = self.scroll.saturating_add(1),
-            },
-            KeyCode::Char('k') | KeyCode::Up => match self.focus {
-                0 => {
-                    let len = self.left_nodes().len();
-                    Self::shift(&mut self.left, len, -1);
-                    self.reset_detail();
-                }
-                1 => {
-                    let len = self.middle_nodes().len();
-                    Self::shift(&mut self.middle, len, -1);
-                    self.scroll = 0;
-                }
-                _ => self.scroll = self.scroll.saturating_sub(1),
-            },
-            KeyCode::Char('h') | KeyCode::Left => self.move_pane(false),
-            KeyCode::Char('l') | KeyCode::Right => self.move_pane(true),
-            KeyCode::Char('g') => {
+            Left => self.move_pane(false),
+            Right => self.move_pane(true),
+            Graph => {
                 self.flip_inspector = false;
                 if let Some(lens) = self
                     .selected()
@@ -719,13 +873,13 @@ impl App {
                     self.status = "Select a source module first".into();
                 }
             }
-            KeyCode::Char('d') | KeyCode::Char('u') => {
+            Depends | UsedBy => {
                 let Some(module) = self.selected().and_then(|id| self.graph.module_for(id)) else {
                     self.status = "Select a source entry or module first".into();
                     return Action::None;
                 };
-                self.jump(module);
-                self.mode = if key.code == KeyCode::Char('d') {
+                self.remembered_jump(module);
+                self.mode = if cmd == Depends {
                     Mode::DependsOn
                 } else {
                     Mode::UsedBy
@@ -733,19 +887,21 @@ impl App {
                 self.middle = 0;
                 self.focus = 1;
                 self.scroll = 0;
+                if let Some((_, landing)) = self.trail.last_mut() {
+                    *landing = (self.view, self.scope, self.focus);
+                }
             }
-            KeyCode::Char('b') => {
+            Overview => {
                 self.mode = Mode::Overview;
                 self.middle = 0;
                 self.scroll = 0;
             }
-            KeyCode::Enter => self.enter_selection(),
-            KeyCode::Char('e') => {
+            Open => self.enter_selection(),
+            Editor => {
                 if let Some(id) = self.preview_target() {
                     return Action::Editor(id);
                 }
             }
-            KeyCode::Char('r') => self.refresh(),
             _ => {}
         }
         Action::None
@@ -1026,6 +1182,7 @@ impl App {
                 width,
                 height,
             );
+            self.search_page.set(area.height.saturating_sub(2).max(1));
             frame.render_widget(ratatui::widgets::Clear, area);
             self.list(
                 frame,
@@ -1063,6 +1220,87 @@ impl App {
             path.push(self.graph.nodes[id].name.clone());
         }
         format!("cande / {}", path.join(" / "))
+    }
+    fn scroll_viewport(&self, lines: &[Line<'static>], area: Rect) -> u16 {
+        let page = area.height.saturating_sub(2).max(1);
+        let width = area.width.saturating_sub(2);
+        // Use the same wrapping algorithm as the widget, including wide characters.
+        let count = Paragraph::new(lines.to_vec())
+            .wrap(Wrap { trim: false })
+            .line_count(width);
+        let max = count
+            .saturating_sub(usize::from(page))
+            .min(usize::from(u16::MAX)) as u16;
+        self.scroll_page.set(page);
+        self.scroll_max.set(max);
+        self.scroll.min(max)
+    }
+    fn draw_help(&self, frame: &mut Frame, area: Rect) {
+        if !self.help_open {
+            return;
+        }
+        let page = area.height.saturating_sub(2).max(1);
+        let mut lines = vec![
+            Line::styled(
+                "Navigation & shortcuts",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Line::raw("Actions depend on the current view. In search, type normally."),
+            Line::raw("Search: arrows, Tab/Shift+Tab, Ctrl+N/P select; Enter jump; Esc cancel."),
+            Line::raw("Help: arrows / PgUp / PgDn scroll; Esc or F1 close."),
+            Line::raw(""),
+        ];
+        lines.extend(keys::help().map(Line::raw));
+        let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
+        let count = paragraph.line_count(area.width.saturating_sub(2));
+        let max = count
+            .saturating_sub(usize::from(page))
+            .min(usize::from(u16::MAX)) as u16;
+        self.help_page.set(page);
+        self.help_max.set(max);
+        frame.render_widget(ratatui::widgets::Clear, area);
+        frame.render_widget(
+            paragraph
+                .block(border("Keyboard help", true))
+                .scroll((self.help_scroll.min(max), 0)),
+            area,
+        );
+    }
+    fn footer(&self, inspector_hint: &str) -> String {
+        use Cmd::*;
+        if self.help_open {
+            return [keys::hint(Close, "close"), "PgUp/PgDn scroll".into()].join(" · ");
+        }
+        if self.search.is_some() {
+            return [
+                keys::hint(Open, "jump"),
+                keys::hint(Close, "cancel"),
+                "F1 help".into(),
+            ]
+            .join(" · ");
+        }
+        let mut hints = vec![keys::hint(Help, "help")];
+        if self.lens_source
+            || self.focus == 2 && self.graph_lens.is_none() && self.interface_lens.is_none()
+        {
+            hints.extend([
+                "PgUp/PgDn scroll".into(),
+                keys::hint(Back, "back"),
+                keys::hint(Editor, "editor"),
+            ]);
+        } else {
+            hints.extend([
+                "arrows/hjkl move".into(),
+                keys::hint(Open, "open"),
+                keys::hint(Back, "back"),
+                keys::hint(Next, "next"),
+            ]);
+            hints.push(inspector_hint.into());
+        }
+        hints.push(keys::hint(Search, "search"));
+        hints.join(" · ")
     }
     fn draw(&self, frame: &mut Frame) {
         let bounds = frame.area();
@@ -1150,31 +1388,40 @@ impl App {
         let workspace = Workspace::new(body, self.flip_inspector, in_graph);
         self.inspector_only
             .set(workspace.main.is_none() && self.focus != 2 && !self.lens_source);
+        self.page_rows.set(
+            workspace
+                .main
+                .unwrap_or(body)
+                .height
+                .saturating_sub(2)
+                .max(1),
+        );
         let inspector_hint = match (workspace.main, workspace.inspector) {
             (None, Some(_)) => "i canvas",
             (Some(_), Some(_)) => "i hide details",
             _ => "i details",
         };
-        let footer = if self.lens_source && in_graph {
+        if self.lens_source && in_graph {
             self.draw_preview(frame, body, true);
-            "j/k scroll · Backspace/Esc back · e editor · r refresh · q quit".into()
         } else if let Some(lens) = &self.graph_lens {
-            lens.draw(frame, workspace, &self.graph, self.preview(), self.scroll);
-            format!(
-                "hjkl/arrows move · Enter open · Backspace back · {inspector_hint} · PgUp/Dn source · q quit"
-            )
+            let preview = self.preview();
+            let scroll = workspace
+                .inspector
+                .map_or(0, |area| self.scroll_viewport(&preview, area));
+            lens.draw(frame, workspace, &self.graph, preview, scroll);
         } else if let Some(lens) = &self.interface_lens {
+            let preview = self.preview();
+            let scroll = workspace
+                .inspector
+                .map_or(0, |area| self.scroll_viewport(&preview, area));
             lens.draw(
                 frame,
                 workspace,
                 &self.graph,
                 self.active_changes(),
-                self.preview(),
-                self.scroll,
+                preview,
+                scroll,
             );
-            format!(
-                "hjkl/arrows move · Enter source · Backspace back · {inspector_hint} · m imports · e editor · q quit"
-            )
         } else if self.at_product_overview() {
             let ids = self.left_nodes();
             // Use the actual canvas geometry, or the canvas that will return
@@ -1196,20 +1443,18 @@ impl App {
                 );
             }
             if let Some(area) = workspace.inspector {
+                let preview = self.product_overview();
+                let scroll = self.scroll_viewport(&preview, area);
                 frame.render_widget(
-                    Paragraph::new(self.product_overview())
+                    Paragraph::new(preview)
                         .block(border("Map details", workspace.main.is_none()))
-                        .wrap(Wrap { trim: false }),
+                        .wrap(Wrap { trim: false })
+                        .scroll((scroll, 0)),
                     area,
                 );
             }
-            format!(
-                "hjkl/arrows move · Enter open · Backspace back · n/p all · {inspector_hint} · / search · g graph · q quit"
-            )
         } else if self.focus == 2 {
             self.draw_preview(frame, body, true);
-            "j/k scroll · Backspace/Esc back · e editor · / search · g graph · r refresh · q quit"
-                .into()
         } else {
             let left_title = match self.view {
                 View::Changes => "Changed interfaces",
@@ -1257,10 +1502,8 @@ impl App {
                     self.draw_preview(frame, area, false);
                 }
             }
-            format!(
-                "hjkl/arrows move · Enter open · Backspace back · {inspector_hint} · / search · g graph · d/u deps · q quit"
-            )
-        };
+        }
+        let footer = self.footer(inspector_hint);
         frame.render_widget(
             Paragraph::new(footer)
                 .block(Block::default().borders(Borders::TOP))
@@ -1268,13 +1511,16 @@ impl App {
             sections[2],
         );
         self.draw_search(frame, bounds);
+        self.draw_help(frame, body);
     }
     fn draw_preview(&self, frame: &mut Frame, area: Rect, active: bool) {
+        let preview = self.preview();
+        let scroll = self.scroll_viewport(&preview, area);
         frame.render_widget(
-            Paragraph::new(self.preview())
+            Paragraph::new(preview)
                 .block(border("Source preview", active))
                 .wrap(Wrap { trim: false })
-                .scroll((self.scroll, 0)),
+                .scroll((scroll, 0)),
             area,
         );
     }
@@ -1696,7 +1942,7 @@ mod tests {
         // Even if a rectangle is omitted because of rounding, size-order
         // navigation can select it; arrows recover to a visible cell.
         *app.map_tiles.borrow_mut() = vec![(a, Rect::new(0, 0, 1, 1))];
-        app.key(key(KeyCode::Char('n')));
+        app.key(key(KeyCode::Tab));
         assert_eq!(app.left_id(), Some(b));
         app.key(key(KeyCode::Left));
         assert_eq!(app.left_id(), Some(a));
@@ -1719,5 +1965,123 @@ mod tests {
         assert_eq!(a.selected(), Some(s));
         let mut t = Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
         t.draw(|f| a.draw(f)).unwrap();
+    }
+    #[test]
+    fn keyboard_contract_and_search_input_are_separate() {
+        let mut g = Graph::new("demo".into());
+        let m = g.add(Kind::Module, "alpha".into(), String::new(), None);
+        g.link(0, m, Relation::Contains);
+        let mut a = App::new(PathBuf::from("."), g, Duration::ZERO);
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        for c in ['e', 'q', '1', 'r', 'g'] {
+            assert!(matches!(
+                a.key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)),
+                Action::None
+            ));
+        }
+        assert!(a.view == View::Structure);
+        assert!(a.graph_lens.is_none());
+        a.key(key(KeyCode::Char(']')));
+        assert!(a.view == View::Entrypoints);
+        a.key(key(KeyCode::Char('[')));
+        assert!(a.view == View::Structure);
+        a.key(key(KeyCode::Char('/')));
+        for c in ['q', '1', 'h', '?'] {
+            a.key(key(KeyCode::Char(c)));
+        }
+        a.key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        assert_eq!(a.search.as_deref(), Some("q1h?"));
+        a.key(key(KeyCode::F(1)));
+        assert!(a.help_open);
+        a.key(key(KeyCode::Esc));
+        assert!(!a.help_open);
+        assert_eq!(a.search.as_deref(), Some("q1h?"));
+        a.key(key(KeyCode::Backspace));
+        assert_eq!(a.search.as_deref(), Some("q1h"));
+        a.key(key(KeyCode::Esc));
+        assert!(a.search.is_none());
+        assert!(matches!(
+            a.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            Action::Quit
+        ));
+    }
+    #[test]
+    fn tab_pages_and_help_are_responsive() {
+        let mut g = Graph::new("demo".into());
+        for i in 0..40 {
+            let id = g.add(Kind::Module, format!("mod-{i:02}"), String::new(), None);
+            g.link(0, id, Relation::Contains);
+        }
+        let mut a = App::new(PathBuf::from("."), g, Duration::ZERO);
+        let mut t = Terminal::new(ratatui::backend::TestBackend::new(60, 18)).unwrap();
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        t.draw(|f| a.draw(f)).unwrap();
+        assert_eq!(a.left, 0);
+        a.key(key(KeyCode::Tab));
+        assert_eq!(a.left, 1);
+        a.key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
+        assert_eq!(a.left, 0);
+        a.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT));
+        assert_eq!(a.left, 39);
+        a.key(key(KeyCode::Home));
+        assert_eq!(a.left, 0);
+        a.key(key(KeyCode::PageDown));
+        assert_eq!(a.left, usize::from(a.page_rows.get()));
+        a.key(key(KeyCode::End));
+        assert_eq!(a.left, 39);
+        a.key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::SHIFT));
+        assert!(a.help_open);
+        t.draw(|f| a.draw(f)).unwrap();
+        let screen: String = t
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(screen.contains("Keyboard help"));
+        a.key(key(KeyCode::PageDown));
+        assert_eq!(a.help_scroll, a.help_page.get().min(a.help_max.get()));
+        a.key(key(KeyCode::End));
+        assert_eq!(a.help_scroll, a.help_max.get());
+        a.key(key(KeyCode::Esc));
+        assert!(!a.help_open);
+        assert_eq!(a.left, 39);
+        // Wrapped source uses the real viewport, never a fixed five-line step.
+        let lines = vec![Line::raw("a long line ".repeat(10)); 20];
+        a.focus = 2;
+        let area = Rect::new(0, 0, 30, 12);
+        assert_eq!(a.scroll_viewport(&lines, area), 0);
+        assert!(a.scroll_max.get() > 20);
+        a.key(key(KeyCode::PageDown));
+        assert_eq!(a.scroll, 10);
+        a.key(key(KeyCode::End));
+        assert_eq!(a.scroll, a.scroll_max.get());
+        a.key(key(KeyCode::Down));
+        assert_eq!(a.scroll, a.scroll_max.get());
+        a.key(key(KeyCode::Home));
+        assert_eq!(a.scroll, 0);
+    }
+    #[test]
+    fn search_jump_returns_to_previous_view_and_selection() {
+        let mut g = Graph::new("demo".into());
+        let module = g.add(Kind::Module, "alpha".into(), String::new(), None);
+        let group = g.add(Kind::EntryGroup, "Launch".into(), String::new(), None);
+        g.link(0, module, Relation::Contains);
+        g.link(0, group, Relation::Contains);
+        let mut a = App::new(PathBuf::from("."), g, Duration::ZERO);
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        a.key(key(KeyCode::Char('2')));
+        assert_eq!(a.left_id(), Some(group));
+        a.key(key(KeyCode::Char('/')));
+        for c in "alpha".chars() {
+            a.key(key(KeyCode::Char(c)));
+        }
+        a.key(key(KeyCode::Enter));
+        assert!(a.view == View::Structure);
+        assert_eq!(a.left_id(), Some(module));
+        a.key(key(KeyCode::Backspace));
+        assert!(a.view == View::Entrypoints);
+        assert_eq!(a.left_id(), Some(group));
     }
 }

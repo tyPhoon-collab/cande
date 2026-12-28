@@ -16,7 +16,7 @@ tree-sitter-swift = "=0.7.4"
 tree-sitter-kotlin-ng = "=1.1.0"
 tree-sitter-dart = "=0.3.0"
 yaml-rust2 = { version = "=0.13.2", default-features = false }
-ratatui = "0.29"
+ratatui = { version = "0.29", features = ["unstable-rendered-line-info"] }
 crossterm = "0.28"
 ignore = "0.4"
 serde = { version = "1", features = ["derive"] }
