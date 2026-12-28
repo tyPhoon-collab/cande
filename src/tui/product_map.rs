@@ -148,7 +148,7 @@ impl ProductMap {
         frame: &mut Frame,
         area: Rect,
         graph: &Graph,
-        ids: &[Id],
+        tiles: &[(Id, Rect)],
         selected: Option<Id>,
         title: &str,
     ) {
@@ -157,7 +157,7 @@ impl ProductMap {
             .borders(Borders::ALL)
             .border_style(Style::default().fg(Color::DarkGray));
         frame.render_widget(outer, area);
-        for (id, tile) in self.visible_tiles(area, ids) {
+        for &(id, tile) in tiles {
             let metric = self.metric(id);
             let active = selected == Some(id);
             let (bg, fg) = colors(metric);
