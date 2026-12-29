@@ -8,6 +8,7 @@ pub(super) struct Catalog {
     pub paths: Vec<PathBuf>,
     pub manifests: Vec<PathBuf>,
     pub pubspecs: Vec<PathBuf>,
+    pub go_mods: Vec<PathBuf>,
 }
 pub(super) fn discover(root: &Path, warnings: &mut Vec<String>) -> Catalog {
     let mut builder = ignore::WalkBuilder::new(root);
@@ -40,6 +41,7 @@ pub(super) fn discover(root: &Path, warnings: &mut Vec<String>) -> Catalog {
     let mut paths = Vec::new();
     let mut manifests = Vec::new();
     let mut pubspecs = Vec::new();
+    let mut go_mods = Vec::new();
     for entry in builder.build() {
         match entry {
             Ok(e)
@@ -60,6 +62,9 @@ pub(super) fn discover(root: &Path, warnings: &mut Vec<String>) -> Catalog {
             {
                 pubspecs.push(e.into_path())
             }
+            Ok(e) if e.file_type().is_some_and(|f| f.is_file()) && e.file_name() == "go.mod" => {
+                go_mods.push(e.into_path())
+            }
             Err(e) => warnings.push(e.to_string()),
             _ => {}
         }
@@ -69,6 +74,7 @@ pub(super) fn discover(root: &Path, warnings: &mut Vec<String>) -> Catalog {
         paths,
         manifests,
         pubspecs,
+        go_mods,
     }
 }
 pub(super) fn read_source(abs: &Path, path: &Path, warnings: &mut Vec<String>) -> Option<String> {

@@ -1,6 +1,7 @@
 mod catalog;
 mod dart;
 mod ecma;
+mod go;
 mod interface;
 mod manifest;
 mod native_languages;
@@ -77,6 +78,7 @@ enum Import {
     Relative(String),
     Kotlin(String),
     Dart(String),
+    Go(String),
     Python {
         module: String,
         member: Option<String>,
@@ -90,6 +92,7 @@ struct Analysis {
     qualified_names: Vec<String>,
     android_namespace: Option<(String, usize)>,
     dart: dart::Facts,
+    go_package: Option<String>,
     interfaces: interface::Facts,
 }
 trait LanguageAdapter {
@@ -129,6 +132,7 @@ impl LanguageAdapter for TreeSitterAdapter {
             }
             Language::Python => Ok(python::analyze(root, source, path)),
             Language::Dart => Ok(dart::analyze(root, source)?),
+            Language::Go => Ok(go::analyze(root, source, path)),
             Language::Swift | Language::Kotlin => {
                 Ok(native_languages::analyze(self.0, root, source, path))
             }
@@ -222,7 +226,7 @@ fn resolve(
         }
     };
     match import {
-        Import::Unresolved(_) | Import::Kotlin(_) | Import::Dart(_) => None,
+        Import::Unresolved(_) | Import::Kotlin(_) | Import::Dart(_) | Import::Go(_) => None,
         Import::Relative(s) => {
             let base = normalize(&path.parent().unwrap_or(Path::new("")).join(s));
             if Language::from_path(&base).is_some_and(Language::is_ecma)
@@ -313,12 +317,15 @@ pub fn index(root: &Path) -> Result<Graph, Box<dyn Error>> {
         paths,
         manifests,
         pubspecs,
+        go_mods,
     } = catalog::discover(root, &mut graph.warnings);
     let mut modules = BTreeMap::new();
     let mut groups = BTreeMap::new();
     let mut imports = Vec::new();
     let mut interface_facts = BTreeMap::new();
     let mut dart_facts = BTreeMap::new();
+    let mut go_facts = BTreeMap::new();
+    let mut go_groups = BTreeMap::new();
     let mut qualified = BTreeMap::<String, Vec<Id>>::new();
     let mut classes = BTreeMap::<String, Vec<Id>>::new();
     let mut namespaces = BTreeMap::<PathBuf, (String, usize)>::new();
@@ -338,6 +345,11 @@ pub fn index(root: &Path) -> Result<Graph, Box<dyn Error>> {
             end_line: source.lines().count().max(1),
         };
         let parent = module_group(&mut graph, &mut groups, &path);
+        let parent = if language == Language::Go {
+            go::package_parent(&mut graph, &path, parent, &mut go_groups)
+        } else {
+            parent
+        };
         let name = path
             .file_stem()
             .unwrap_or(path.as_os_str())
@@ -363,6 +375,9 @@ pub fn index(root: &Path) -> Result<Graph, Box<dyn Error>> {
             graph.warnings.push(format!("Partial syntax tree: {label}"));
         }
         interface_facts.insert(path.clone(), a.interfaces);
+        if language == Language::Go {
+            go_facts.insert(path.clone(), a.go_package);
+        }
         if language == Language::Dart {
             dart_facts.insert(path.clone(), a.dart);
         }
@@ -432,10 +447,13 @@ pub fn index(root: &Path) -> Result<Graph, Box<dyn Error>> {
         imports.push((path, module, a.imports));
     }
     let dart_packages = dart::packages(root, pubspecs, &mut graph);
+    let go_packages = go::Packages::discover(root, go_mods, &go_facts, &mut graph);
+    go_packages.annotate(root, &go_groups, &mut graph);
     for (path, from, items) in imports {
         for item in items {
             let target = match &item {
                 Import::Dart(uri) => dart::resolve(&path, uri, &dart_packages, &modules),
+                Import::Go(import) => go_packages.resolve(root, &path, import, &go_groups),
                 Import::Kotlin(name) => qualified
                     .get(name)
                     .filter(|ids| ids.len() == 1)

@@ -88,6 +88,7 @@ const KOTLIN_HIGHLIGHTS: &str = r#"; Kotlin-ng does not export a highlight query
 fn config(lang: Language) -> Result<HighlightConfiguration, String> {
     let (queries, locals): (String, &str) = match lang {
         Language::Rust => (tree_sitter_rust::HIGHLIGHTS_QUERY.into(), ""),
+        Language::Go => (tree_sitter_go::HIGHLIGHTS_QUERY.into(), ""),
         Language::Python => (tree_sitter_python::HIGHLIGHTS_QUERY.into(), ""),
         Language::Dart => (
             tree_sitter_dart::HIGHLIGHTS_QUERY.into(),
@@ -323,6 +324,12 @@ mod tests {
                 Language::Rust,
                 "fn hello() { let text = \"日本語\"; }\n",
                 "fn",
+                Color::LightMagenta,
+            ),
+            (
+                Language::Go,
+                "package main\nfunc main() { println(\"日本語\") }\n",
+                "func",
                 Color::LightMagenta,
             ),
             (

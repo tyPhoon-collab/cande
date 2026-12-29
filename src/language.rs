@@ -11,6 +11,7 @@ pub(crate) enum Language {
     Swift,
     Kotlin,
     Dart,
+    Go,
 }
 impl Language {
     pub(crate) fn name(self) -> &'static str {
@@ -22,6 +23,7 @@ impl Language {
             Self::Swift => "Swift",
             Self::Kotlin => "Kotlin",
             Self::Dart => "Dart",
+            Self::Go => "Go",
         }
     }
     pub(crate) fn is_ecma(self) -> bool {
@@ -37,6 +39,7 @@ impl Language {
             "swift" => Some(Self::Swift),
             "kt" | "kts" => Some(Self::Kotlin),
             "dart" => Some(Self::Dart),
+            "go" => Some(Self::Go),
             _ => None,
         }
     }
@@ -50,6 +53,7 @@ impl Language {
             Self::Swift => tree_sitter_swift::LANGUAGE.into(),
             Self::Kotlin => tree_sitter_kotlin_ng::LANGUAGE.into(),
             Self::Dart => tree_sitter_dart::LANGUAGE.into(),
+            Self::Go => tree_sitter_go::LANGUAGE.into(),
         }
     }
     pub(crate) fn supported_names() -> String {
@@ -62,6 +66,7 @@ impl Language {
             Self::Swift,
             Self::Kotlin,
             Self::Dart,
+            Self::Go,
         ]
         .into_iter()
         .map(Self::name)

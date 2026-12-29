@@ -1032,3 +1032,146 @@ void main() => runApp(Object());
         && n["name"] == "build"
         && n["location"]["path"] == "app/lib/main.dart"));
 }
+
+#[test]
+fn go_packages_and_launch() {
+    let root =
+        Fixture(Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("go-{}", std::process::id())));
+    fs::create_dir(&root.0).unwrap();
+    write(&root.0, "go.mod", "module example.com/demo\n\ngo 1.24\n");
+    write(
+        &root.0,
+        "cmd/main.go",
+        r#"package main
+import (
+    "fmt"
+    x "example.com/demo/lib"
+    _ "example.com/demo"
+    . `example.com/demo/src`
+    "example.com/demo/ambiguous"
+    "example.com/demo/nested"
+    "example.com/demo/onlytests"
+    "example.com/demonstration/lib"
+    "example.com/demo/cmd"
+)
+func main() { fmt.Println(x.Public) }
+"#,
+    );
+    write(&root.0, "root.go", "package root\nfunc Public() {}\n");
+    write(&root.0, "src/tool.go", "package tool\nfunc Public() {}\n");
+    write(
+        &root.0,
+        "lib/a.go",
+        r#"package lib
+type (
+    T struct {}
+    API interface {
+        Get() string
+    }
+    Alias = T
+)
+const (
+    Public = 1
+    hidden = 2
+)
+var X, Y = 1, 2
+func (T) Method() string { return "ok" }
+func main() {}
+func (T) main() {}
+func Hidden() {
+    var local = 1
+    _ = local
+}
+"#,
+    );
+    write(&root.0, "lib/b.go", "package lib\nfunc Other() {}\n");
+    write(
+        &root.0,
+        "lib/b_test.go",
+        "package lib_test\nfunc TestOther() {}\n",
+    );
+    write(&root.0, "ambiguous/a.go", "package first\n");
+    write(&root.0, "ambiguous/b.go", "package second\n");
+    write(&root.0, "nested/go.mod", "module example.com/demo/nested\n");
+    write(&root.0, "nested/lib.go", "package nested\n");
+    write(
+        &root.0,
+        "onlytests/main_test.go",
+        "package main\nfunc main() {}\n",
+    );
+    write(
+        &root.0,
+        "badmain/main.go",
+        "package main\nfunc main(x int) {}\n",
+    );
+    write(&root.0, "web/index.ts", "export const item = 1;\n");
+    let graph = read_graph(&root.0);
+    assert_eq!(graph, read_graph(&root.0));
+    let nodes = graph["nodes"].as_array().unwrap();
+    let edges = graph["edges"].as_array().unwrap();
+    let module = |path: &str| {
+        nodes
+            .iter()
+            .find(|n| n["kind"] == "Module" && n["location"]["path"] == path)
+            .unwrap()
+    };
+    let parents = |path: &str| {
+        let id = &module(path)["id"];
+        edges
+            .iter()
+            .find(|e| e["relation"] == "Contains" && &e["to"] == id)
+            .unwrap()["from"]
+            .clone()
+    };
+    let from = &module("cmd/main.go")["id"];
+    let imports: Vec<_> = edges
+        .iter()
+        .filter(|e| e["relation"] == "Imports" && &e["from"] == from)
+        .map(|e| e["to"].clone())
+        .collect();
+    assert_eq!(imports.len(), 3, "{imports:?}");
+    for target in ["lib/a.go", "lib/b.go", "root.go", "src/tool.go"] {
+        assert!(imports.contains(&parents(target)), "missing {target}");
+    }
+    let launch = nodes
+        .iter()
+        .find(|n| n["kind"] == "EntryGroup" && n["name"] == "1 Launch")
+        .unwrap();
+    let launched: Vec<_> = edges
+        .iter()
+        .filter(|e| e["relation"] == "Contains" && e["from"] == launch["id"])
+        .collect();
+    assert_eq!(launched.len(), 1);
+    assert_eq!(
+        nodes[launched[0]["to"].as_u64().unwrap() as usize]["location"]["path"],
+        "cmd/main.go"
+    );
+    for name in [
+        "T", "API", "Alias", "Public", "X", "Y", "Method", "Other", "Hidden",
+    ] {
+        assert!(
+            nodes
+                .iter()
+                .any(|n| n["kind"] == "Symbol" && n["name"] == name),
+            "{name}"
+        );
+    }
+    assert!(
+        !nodes
+            .iter()
+            .any(|n| n["kind"] == "Symbol" && n["name"] == "local")
+    );
+    assert!(!nodes.iter().any(
+        |n| n["kind"] == "Entrypoint" && n["name"].as_str().unwrap().starts_with("TestOther ·")
+    ));
+    assert!(
+        nodes
+            .iter()
+            .any(|n| n["kind"] == "File" && n["detail"] == "TypeScript")
+    );
+    assert!(
+        graph["warnings"].as_array().unwrap().is_empty(),
+        "{:?}",
+        graph["warnings"]
+    );
+}
