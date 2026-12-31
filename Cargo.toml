@@ -4,6 +4,8 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 description = "A deterministic software structure browser"
+repository = "https://github.com/tyPhoon-collab/cande"
+license = "MIT"
 
 [dependencies]
 tree-sitter = "0.25"
@@ -24,3 +26,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.9"
 roxmltree = "=0.21.3"
+
+# Release artifacts are produced by cargo-dist, not published to crates.io.
+[profile.dist]
+inherits = "release"
+lto = "thin"

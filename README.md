@@ -2,7 +2,18 @@
 
 Software Twin の読み取り専用ブラウザ。ソースコードから決定論的なモデルを作り、入口や構造から実装へたどるためのTUIです。
 
-## 起動
+## インストール
+
+初回リリース公開後は GitHub Releases のバイナリを mise で取得できます。
+
+```sh
+mise use -g github:tyPhoon-collab/cande@0.1.0
+cande /path/to/project
+```
+
+[GitHub Releases](https://github.com/tyPhoon-collab/cande/releases) からアーカイブを直接ダウンロードすることもできます。
+
+## 起動（ソースから）
 
 ```sh
 cargo run -- /path/to/project
@@ -91,6 +102,8 @@ Tree-sitterのハイライトクエリでRust、TypeScript/TSX、JavaScript/JSX�
 
 現行側への行の重なりであり、契約変更や呼び出し影響を証明するものではありません。削除されたIF、削除のみの行、未解析ファイル、間接的依存による影響は検出できません。解析後にソースが変わった場合は除外し、件数を表示します。次の段階は旧版・新版の構造比較（追加・削除・シグネチャ変更）です。
 
+リリース手順は [docs/RELEASE.md](docs/RELEASE.md) を参照してください。
+
 ## 品質ゲート（開発者向け）
 
 `mise.toml` で Rust / hk / ast-grep / Betterleaks / cargo-deny / Taplo のバージョンを固定します。必要なツールがまだない環境では事前に `mise install` で準備してください。
@@ -120,3 +133,9 @@ mise x -- hk install --mise  # このリポジトリにフックを登録（自�
 - `analyzer-read-only`: analyzer 内の代表的なファイル作成・変更・削除APIを禁止。
 
 ルールは構文ベースのガードレールで、任意の別名・マクロ・間接呼び出しまで含めた権限境界やサンドボックスではありません。正例・負例は `checks/tests` に維持します。変更時は `ast-grep test --config sgconfig.yml --skip-snapshot-tests` を実行してください。
+
+## ライセンス
+
+[MIT](LICENSE)
+
+依存ライブラリのライセンスと著作権表記: [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt)

@@ -1,0 +1,31 @@
+# Included by dist before each native target's release build.
+- name: Check Rust formatting
+  run: cargo fmt --all -- --check
+- name: Check Rust lints
+  run: cargo clippy --locked --all-targets -- -D warnings
+- name: Run tests
+  run: cargo test --locked
+# One union-of-targets check on the Linux runner gates the whole release.
+- name: Set up mise for license notices
+  if: runner.os == 'Linux'
+  uses: jdx/mise-action@186c1e6956aee58542de6e7351b962c1cfdb5f59 # v5.9.0
+  with:
+    version: "2026.11.6"
+    cache: false
+    install: false
+- name: Install license generator
+  if: runner.os == 'Linux'
+  run: mise install github:EmbarkStudios/cargo-about
+- name: Verify third-party notices
+  if: runner.os == 'Linux'
+  env:
+    MISE_AUTO_INSTALL: "false"
+    MISE_EXEC_AUTO_INSTALL: "false"
+  shell: bash
+  run: |
+    mise x github:EmbarkStudios/cargo-about -- cargo about generate --locked --fail about.hbs | tr -d '\r' | sed '${/^$/d;}' > THIRD_PARTY_NOTICES.txt
+    if grep -Ei 'ERROR: missing source license|<copyright holders>' THIRD_PARTY_NOTICES.txt; then
+      echo 'Missing verified license text'
+      exit 1
+    fi
+    git diff --exit-code -- THIRD_PARTY_NOTICES.txt

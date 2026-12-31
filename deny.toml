@@ -1,4 +1,4 @@
-# Dependency policy for Cande. No license choice is made for the Cande crate.
+# Dependency policy for Cande.
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
@@ -11,8 +11,6 @@ allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 [advisories]
 yanked = "deny"
 
-# Provisional permissive dependency license allowlist. Revisit before release.
-# Cande itself is unpublished until its own license is chosen.
+# Permissive license allowlist; check Cande as well as its dependencies.
 [licenses]
 allow = ["MIT", "Apache-2.0", "Zlib", "Unicode-3.0"]
-private = { ignore = true }
