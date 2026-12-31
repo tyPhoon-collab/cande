@@ -1,6 +1,6 @@
 //! Dart symbol extraction from the grammar's upstream tags query, plus literal
 //! library dependencies and a source-backed Flutter runApp entry candidate.
-use super::{Analysis, Definition, EntryClass, Import, normalize, value};
+use super::{Analysis, Definition, EntryClass, Import, normalize, path_label, value};
 use crate::model::{Evidence, Graph, Id, Kind, Relation, source_revision};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -435,7 +435,7 @@ pub(super) fn packages(root: &Path, mut paths: Vec<PathBuf>, graph: &mut Graph) 
         };
         graph
             .source_revisions
-            .insert(path.to_string_lossy().into_owned(), source_revision(&src));
+            .insert(path_label(path), source_revision(&src));
         if let Some(name) = package_name(&src) {
             packages
                 .entry(name)
@@ -522,7 +522,7 @@ pub(super) fn index(
         let [entry] = entries.as_slice() else {
             continue;
         };
-        let path_str = path.to_string_lossy().into_owned();
+        let path_str = path_label(path);
         let mut evidence = vec![
             Evidence {
                 path: path_str.clone(),

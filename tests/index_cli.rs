@@ -62,6 +62,23 @@ fn deterministic_mixed_repository() {
     write(&root.0, "ignored.ts", "export const ignored=true;");
     let g = read_graph(&root.0);
     assert_eq!(g, read_graph(&root.0), "graph should be deterministic");
+    let revisions = g["source_revisions"].as_object().unwrap();
+    for path in [
+        "Cargo.toml",
+        "src/main.rs",
+        "src/alpha.rs",
+        "src/beta.rs",
+        "web/index.ts",
+        "web/lib/x.ts",
+    ] {
+        assert!(revisions.contains_key(path), "missing revision for {path}");
+    }
+    assert!(revisions.keys().all(|path| !path.contains('\\')));
+    for node in g["nodes"].as_array().unwrap() {
+        if let Some(path) = node["location"]["path"].as_str() {
+            assert!(revisions.contains_key(path), "untracked location: {path}");
+        }
+    }
     let nodes = g["nodes"].as_array().unwrap();
     let edges = g["edges"].as_array().unwrap();
     let id = |path: &str| {

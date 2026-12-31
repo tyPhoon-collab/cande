@@ -1,7 +1,7 @@
 //! Configuration-backed entry discovery. Providers emit the same candidate
 //! and evidence model; they never execute scripts or inspect generated output.
 mod android;
-use super::{EntryClass, Language};
+use super::{EntryClass, Language, path_label};
 use crate::model::{Evidence, Graph, Id, Kind, Location, Relation, source_revision};
 use serde_json::Value as Json;
 use std::{
@@ -71,7 +71,7 @@ impl Config<'_> {
             None
         };
         Evidence {
-            path: self.path.to_string_lossy().into_owned(),
+            path: path_label(self.path),
             line,
             field: field.into(),
             value: value.into(),
@@ -541,7 +541,7 @@ pub(super) fn index(
         if let Ok(text) = fs::read_to_string(abs.clone()) {
             graph
                 .source_revisions
-                .insert(path.to_string_lossy().into_owned(), source_revision(&text));
+                .insert(path_label(path), source_revision(&text));
             configs.insert(path.to_owned(), text);
         }
     }
@@ -562,7 +562,7 @@ pub(super) fn index(
                 if path.file_name().is_some_and(|f| f == provider.filename()) {
                     match provider.discover(Config { path, text }, &ctx) {
                         Ok(items) => candidates.extend(items),
-                        Err(e) => warnings.push(format!("Manifest {}: {e}", path.display())),
+                        Err(e) => warnings.push(format!("Manifest {}: {e}", path_label(path))),
                     }
                 }
             }

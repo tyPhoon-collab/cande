@@ -1,5 +1,5 @@
 //! Go declarations and conservative, module-local package import candidates.
-use super::{Analysis, Definition, EntryClass, Import, value};
+use super::{Analysis, Definition, EntryClass, Import, path_label, value};
 use crate::model::{Graph, Id, Kind, Relation, SymbolKind, source_revision};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -37,12 +37,12 @@ pub(super) fn package_parent(
         let label = if dir.as_os_str().is_empty() {
             "Go root package".into()
         } else {
-            format!("Go package · {}", dir.display())
+            format!("Go package · {}", path_label(dir))
         };
         let id = graph.add(
             Kind::Module,
             label,
-            format!("Go source directory: {}", dir.display()),
+            format!("Go source directory: {}", path_label(dir)),
             None,
         );
         graph.link(0, id, Relation::Contains);
@@ -254,10 +254,9 @@ impl Packages {
             };
             let value = super::catalog::read_source(&abs, relative, &mut graph.warnings).and_then(
                 |source| {
-                    graph.source_revisions.insert(
-                        relative.to_string_lossy().into_owned(),
-                        source_revision(&source),
-                    );
+                    graph
+                        .source_revisions
+                        .insert(path_label(relative), source_revision(&source));
                     module_path(&source)
                 },
             );
@@ -313,13 +312,13 @@ impl Packages {
             let import = if relative.as_os_str().is_empty() {
                 prefix.to_owned()
             } else {
-                format!("{prefix}/{}", relative.display())
+                format!("{prefix}/{}", path_label(relative))
             };
             graph.append_module_detail(
                 *id,
                 &format!(
                     "\nGo package: {name} · {import} · module declaration: {}",
-                    module.join("go.mod").display()
+                    path_label(&module.join("go.mod"))
                 ),
             );
         }

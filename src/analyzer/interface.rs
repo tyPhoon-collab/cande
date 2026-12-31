@@ -2,7 +2,7 @@
 //! records with source locations, never execute code or query a live server.
 mod electron;
 mod mcp;
-use super::{Language, value};
+use super::{Language, path_label, value};
 use crate::model::{Graph, Id, InterfaceInfo, Kind, Location, Relation, SiteRole};
 use std::{
     collections::BTreeMap,
@@ -32,7 +32,7 @@ impl Site {
             role,
             name: name.into(),
             location: Location {
-                path: path.to_string_lossy().into_owned(),
+                path: path_label(path),
                 line: n.start_position().row + 1,
                 end_line: n.end_position().row + 1,
             },
