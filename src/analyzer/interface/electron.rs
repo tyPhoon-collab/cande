@@ -1,6 +1,6 @@
 //! Electron IPC and contextBridge facts, static resolution and protocol records.
 use super::{Graph, Id, Node, Record, Site, SiteRole, children, literal, value, walk};
-use crate::analyzer::{Import, resolve};
+use crate::analyzer::{Import, path_label, resolve};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
@@ -615,7 +615,7 @@ fn ipc_records(ctx: &Context<'_>) -> Vec<Record> {
             let names = values.filter(|s| !s.is_empty()).unwrap_or_else(|| {
                 BTreeSet::from([format!(
                     "[unresolved] {}:{}",
-                    path.display(),
+                    path_label(path),
                     c.site.location.line
                 )])
             });
@@ -666,7 +666,7 @@ fn ipc_records(ctx: &Context<'_>) -> Vec<Record> {
             kind,
             callers,
             handlers,
-            package.display(),
+            path_label(&package),
             if ops.is_empty() {
                 String::new()
             } else {

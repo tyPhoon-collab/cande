@@ -1,5 +1,5 @@
 //! Source discovery and bounded, read-only source loading.
-use super::{Language, manifest};
+use super::{Language, manifest, path_label};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -81,18 +81,18 @@ pub(super) fn read_source(abs: &Path, path: &Path, warnings: &mut Vec<String>) -
     let metadata = match fs::metadata(abs) {
         Ok(m) => m,
         Err(e) => {
-            warnings.push(format!("{}: {e}", path.display()));
+            warnings.push(format!("{}: {e}", path_label(path)));
             return None;
         }
     };
     if metadata.len() > 2_000_000 {
-        warnings.push(format!("Skipped large source: {}", path.display()));
+        warnings.push(format!("Skipped large source: {}", path_label(path)));
         return None;
     }
     let source = match fs::read_to_string(abs) {
         Ok(s) => s,
         Err(e) => {
-            warnings.push(format!("{}: {e}", path.display()));
+            warnings.push(format!("{}: {e}", path_label(path)));
             return None;
         }
     };

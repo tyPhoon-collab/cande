@@ -17,6 +17,17 @@ use std::{
 };
 use tree_sitter::{Node, Parser};
 
+/// Stable repository-relative labels shared by JSON, graph evidence, and Git paths.
+/// Only translate the platform separator: a literal backslash is valid on Unix.
+fn path_label(path: &Path) -> String {
+    let label = path.to_string_lossy();
+    if std::path::MAIN_SEPARATOR == '/' {
+        label.into_owned()
+    } else {
+        label.replace(std::path::MAIN_SEPARATOR, "/")
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum EntryClass {
     Launch,
@@ -290,7 +301,7 @@ fn module_group(graph: &mut Graph, groups: &mut BTreeMap<PathBuf, Id>, path: &Pa
             let id = graph.add(
                 Kind::Module,
                 name.into_owned(),
-                format!("Source directory group: {}", prefix.display()),
+                format!("Source directory group: {}", path_label(&prefix)),
                 None,
             );
             graph.link(parent, id, Relation::Contains);
@@ -335,7 +346,7 @@ pub fn index(root: &Path) -> Result<Graph, Box<dyn Error>> {
         let Some(source) = catalog::read_source(&abs, &path, &mut graph.warnings) else {
             continue;
         };
-        let label = path.to_string_lossy().into_owned();
+        let label = path_label(&path);
         graph
             .source_revisions
             .insert(label.clone(), source_revision(&source));
@@ -497,6 +508,17 @@ pub fn index(root: &Path) -> Result<Graph, Box<dyn Error>> {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn portable_source_path_labels() {
+        let relative = std::path::Path::new("src").join("nested").join("main.rs");
+        assert_eq!(super::path_label(&relative), "src/nested/main.rs");
+        #[cfg(unix)]
+        assert_eq!(
+            super::path_label(std::path::Path::new(r"src/a\b.rs")),
+            r"src/a\b.rs"
+        );
+    }
+
     use super::*;
     #[test]
     fn flutter_launch_keeps_main_as_primary_target() {

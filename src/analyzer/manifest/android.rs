@@ -1,5 +1,6 @@
 //! Source-manifest launcher declarations; no Gradle invocation or manifest merge.
 use super::{Candidate, Config, Context, LaunchProvider, unique};
+use crate::analyzer::path_label;
 use crate::model::{Evidence, Id};
 use roxmltree::{Document, Node};
 use std::path::Path;
@@ -37,7 +38,7 @@ fn child_tag<'a, 'input>(
 
 fn evidence(c: &Config<'_>, node: Node<'_, '_>, field: &str, value: &str) -> Evidence {
     Evidence {
-        path: c.path.to_string_lossy().into_owned(),
+        path: path_label(c.path),
         line: Some(node.document().text_pos_at(node.range().start).row as usize),
         field: field.into(),
         value: value.into(),
@@ -54,7 +55,7 @@ fn namespace(c: &Config<'_>, root: Node<'_, '_>, ctx: &Context<'_>) -> Option<Ev
         let gradle = src.parent()?.join("build.gradle.kts");
         if let Some((value, line)) = ctx.namespaces.get(&gradle) {
             return qualified_name(value).then(|| Evidence {
-                path: gradle.to_string_lossy().into_owned(),
+                path: path_label(&gradle),
                 line: Some(*line),
                 field: "android.namespace".into(),
                 value: value.clone(),
@@ -184,7 +185,7 @@ impl LaunchProvider for Android {
                     class_target(&c, ctx, name)
                 });
                 entries.push(Candidate {
-                    title: format!("Android · {raw} · {}", c.path.display()),
+                    title: format!("Android · {raw} · {}", path_label(c.path)),
                     detail: if alias {
                         "Android launcher alias (source manifest, unmerged)".into()
                     } else {
