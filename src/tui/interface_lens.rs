@@ -273,7 +273,11 @@ mod tests {
         t.draw(|f| {
             lens.draw(
                 f,
-                Workspace::new(f.area(), false, true),
+                Workspace::new(
+                    f.area(),
+                    false,
+                    super::super::workspace::WorkspaceRole::Graph,
+                ),
                 &graph,
                 Some(&changes),
                 vec![],

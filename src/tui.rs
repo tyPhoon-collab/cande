@@ -10,7 +10,7 @@ mod workspace;
 use graph_lens::GraphLens;
 use interface_lens::InterfaceLens;
 use product_map::{MapDirection, ProductMap};
-use workspace::Workspace;
+use workspace::{Workspace, WorkspaceRole};
 
 use crate::{
     analyzer,
@@ -1212,6 +1212,62 @@ mod tests {
         a.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert!(a.at_product_overview());
     }
+    #[test]
+    fn wide_source_preview_expands_on_exploration_and_restores_on_back() {
+        let mut graph = Graph::new("demo".into());
+        let root = graph.add(Kind::Module, "app".into(), String::new(), None);
+        let symbol = graph.add(Kind::Symbol, "implementation".into(), String::new(), None);
+        graph.link(0, root, Relation::Contains);
+        graph.link(root, symbol, Relation::Contains);
+        let mut app = App::new(PathBuf::from("."), graph, Duration::ZERO);
+        let mut term = Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
+        let row = |t: &mut Terminal<ratatui::backend::TestBackend>, a: &App| {
+            t.draw(|f| a.draw(f)).unwrap();
+            t.backend().buffer().content()[360..480]
+                .iter()
+                .map(|c| c.symbol())
+                .collect::<String>()
+        };
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let overview = row(&mut term, &app);
+        assert!(
+            overview
+                .chars()
+                .skip(80)
+                .collect::<String>()
+                .contains("Map details")
+        );
+        app.key(key(KeyCode::Enter));
+        // Selecting a symbol from the module opens the exploration list/preview.
+        if app.nav.focus == Focus::Map {
+            app.key(key(KeyCode::Enter));
+        }
+        assert_eq!(app.nav.focus, Focus::Items);
+        let preview = row(&mut term, &app);
+        assert!(
+            preview
+                .chars()
+                .skip(40)
+                .take(30)
+                .collect::<String>()
+                .contains("Source preview")
+        );
+        app.key(key(KeyCode::Enter));
+        assert_eq!(app.nav.focus, Focus::Source);
+        let full = row(&mut term, &app);
+        assert!(
+            full.chars()
+                .take(30)
+                .collect::<String>()
+                .contains("Source preview")
+        );
+        app.key(key(KeyCode::Backspace));
+        assert_eq!(app.nav.focus, Focus::Items);
+        assert_eq!(row(&mut term, &app), preview);
+        app.key(key(KeyCode::Char('1')));
+        assert_eq!(row(&mut term, &app), overview);
+    }
+
     #[test]
     fn compact_inspector_and_progressive_source() {
         let mut graph = Graph::new("demo".into());

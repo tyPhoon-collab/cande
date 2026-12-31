@@ -388,7 +388,19 @@ mod tests {
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
         terminal
-            .draw(|f| lens.draw(f, Workspace::new(f.area(), false, true), &graph, vec![], 0))
+            .draw(|f| {
+                lens.draw(
+                    f,
+                    Workspace::new(
+                        f.area(),
+                        false,
+                        super::super::workspace::WorkspaceRole::Graph,
+                    ),
+                    &graph,
+                    vec![],
+                    0,
+                )
+            })
             .unwrap();
         let screen: String = terminal
             .backend()

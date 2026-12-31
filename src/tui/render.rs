@@ -313,7 +313,14 @@ impl App {
         );
 
         let body = sections[1];
-        let workspace = Workspace::new(body, self.nav.flip_inspector, in_graph);
+        let role = if in_graph {
+            WorkspaceRole::Graph
+        } else if self.nav.focus == Focus::Items {
+            WorkspaceRole::Source
+        } else {
+            WorkspaceRole::Overview
+        };
+        let workspace = Workspace::new(body, self.nav.flip_inspector, role);
         self.viewport.inspector_only.set(
             workspace.main.is_none() && self.nav.focus != Focus::Source && !self.nav.lens_source,
         );
