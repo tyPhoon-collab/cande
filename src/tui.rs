@@ -18,7 +18,10 @@ use crate::{
     highlight::PreviewCache,
     model::{Graph, Id, Kind, Relation},
 };
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
+    MouseEventKind,
+};
 use ratatui::{
     Frame,
     layout::{Constraint, Direction, Layout, Rect},
@@ -115,6 +118,7 @@ impl SelectionIdentity {
 // Geometry measured by the renderer; not part of navigation history.
 struct Viewport {
     map_tiles: RefCell<Vec<(Id, Rect)>>,
+    map_visible: Cell<bool>,
     inspector_only: Cell<bool>,
     help_page: Cell<u16>,
     help_max: Cell<u16>,
@@ -127,6 +131,7 @@ impl Default for Viewport {
     fn default() -> Self {
         Self {
             map_tiles: RefCell::new(Vec::new()),
+            map_visible: Cell::new(false),
             inspector_only: Cell::new(false),
             help_page: Cell::new(1),
             help_max: Cell::new(0),
@@ -136,6 +141,18 @@ impl Default for Viewport {
             scroll_max: Cell::new(0),
         }
     }
+}
+
+// A double-click must target the same displayed tile, in the same scope.
+const DOUBLE_CLICK_INTERVAL: Duration = Duration::from_millis(400);
+
+struct MapClick {
+    scope: Id,
+    id: Id,
+    rect: Rect,
+    column: u16,
+    row: u16,
+    at: Instant,
 }
 
 struct App {
@@ -153,6 +170,7 @@ struct App {
     trail: Vec<(Navigation, (View, Id, Focus))>,
     help_open: bool,
     help_scroll: u16,
+    last_map_click: Option<MapClick>,
 }
 impl App {
     fn new(root: PathBuf, graph: Graph, elapsed: Duration) -> Self {
@@ -172,6 +190,7 @@ impl App {
             trail: Vec::new(),
             help_open: false,
             help_scroll: 0,
+            last_map_click: None,
         }
     }
     fn left_nodes(&self) -> Vec<Id> {
@@ -445,6 +464,85 @@ impl App {
             Err(e) => self.status = format!("Refresh failed: {e}"),
         }
     }
+    fn mouse(&mut self, event: MouseEvent, now: Instant) -> bool {
+        // Releases and motion do not select anything; dragging cancels a pair.
+        match event.kind {
+            MouseEventKind::Moved | MouseEventKind::Up(_) => return false,
+            MouseEventKind::Down(MouseButton::Left) if event.modifiers.is_empty() => {}
+            _ => {
+                self.last_map_click = None;
+                return false;
+            }
+        }
+        let previous = self.last_map_click.take();
+        if !self.viewport.map_visible.get()
+            || self.help_open
+            || self.search.is_some()
+            || !self.at_product_overview()
+            || self.nav.graph_lens.is_some()
+            || self.nav.interface_lens.is_some()
+        {
+            return false;
+        }
+        let hit = self
+            .viewport
+            .map_tiles
+            .borrow()
+            .iter()
+            .find_map(|&(id, rect)| {
+                (event.column >= rect.x
+                    && event.column < rect.right()
+                    && event.row >= rect.y
+                    && event.row < rect.bottom())
+                .then_some((id, rect))
+            });
+        let Some((id, rect)) = hit else { return false };
+        let Some(index) = self.left_nodes().iter().position(|&n| n == id) else {
+            return false;
+        };
+        let double = previous.is_some_and(|click| {
+            click.scope == self.nav.scope
+                && click.id == id
+                && click.rect == rect
+                && self.left_id() == Some(id)
+                && click.column.abs_diff(event.column) <= 1
+                && click.row.abs_diff(event.row) <= 1
+                && now.saturating_duration_since(click.at) <= DOUBLE_CLICK_INTERVAL
+        });
+        self.status.clear();
+        self.nav.left = index;
+        self.reset_detail();
+        if double {
+            self.viewport.map_visible.set(false);
+            self.enter_selection();
+        } else {
+            self.last_map_click = Some(MapClick {
+                scope: self.nav.scope,
+                id,
+                rect,
+                column: event.column,
+                row: event.row,
+                at: now,
+            });
+        }
+        true
+    }
+    fn event(&mut self, event: Event, now: Instant) -> Option<Action> {
+        match event {
+            Event::Key(key) => Some(self.key(key)),
+            Event::Mouse(mouse) => self.mouse(mouse, now).then_some(Action::None),
+            Event::Resize(_, _) => {
+                self.last_map_click = None;
+                self.viewport.map_visible.set(false);
+                Some(Action::None)
+            }
+            Event::FocusLost => {
+                self.last_map_click = None;
+                None
+            }
+            _ => None,
+        }
+    }
     fn move_map(&mut self, direction: MapDirection) {
         let ids = self.left_nodes();
         let Some(selected) = ids.get(self.nav.left).copied() else {
@@ -625,6 +723,7 @@ impl App {
         if key.kind == KeyEventKind::Release {
             return Action::None;
         }
+        self.last_map_click = None;
         let cmd = keys::decode(key);
         if cmd == Some(Cmd::Quit) && key.modifiers == KeyModifiers::CONTROL {
             return Action::Quit;
@@ -985,19 +1084,23 @@ pub fn run(
     let mut term = terminal::Session::enter()?;
     loop {
         term.screen.draw(|f| app.draw(f))?;
-        if let Event::Key(k) = event::read()? {
-            match app.key(k) {
-                Action::Quit => return Ok(()),
-                Action::Editor(id) => {
-                    // Restore the real shell while the editor owns the terminal.
-                    drop(term);
-                    if let Err(e) = open_editor(&app.root, &app.graph, id) {
-                        app.status = e.to_string();
-                    }
-                    term = terminal::Session::enter()?;
-                }
-                Action::None => {}
+        // Motion, release and other ignored events need no repaint.
+        let action = loop {
+            if let Some(action) = app.event(event::read()?, Instant::now()) {
+                break action;
             }
+        };
+        match action {
+            Action::Quit => return Ok(()),
+            Action::Editor(id) => {
+                // Restore the real shell while the editor owns the terminal.
+                drop(term);
+                if let Err(e) = open_editor(&app.root, &app.graph, id) {
+                    app.status = e.to_string();
+                }
+                term = terminal::Session::enter()?;
+            }
+            Action::None => {}
         }
     }
 }
@@ -1346,6 +1449,180 @@ mod tests {
         assert!(matches!(app.key(key(KeyCode::Esc)), Action::None));
         assert!(matches!(app.key(key(KeyCode::Char('q'))), Action::Quit));
     }
+    fn mouse_map_fixture() -> (App, Id, Id, Id) {
+        let mut graph = Graph::new("demo".into());
+        let a = graph.add(Kind::Module, "alpha".into(), String::new(), None);
+        let b = graph.add(Kind::Module, "beta".into(), String::new(), None);
+        let child = graph.add(Kind::Module, "child".into(), String::new(), None);
+        graph.link(0, a, Relation::Contains);
+        graph.link(0, b, Relation::Contains);
+        graph.link(b, child, Relation::Contains);
+        (
+            App::new(PathBuf::from("."), graph, Duration::ZERO),
+            a,
+            b,
+            child,
+        )
+    }
+
+    fn tile_click(app: &App, id: Id) -> MouseEvent {
+        let rect = app
+            .viewport
+            .map_tiles
+            .borrow()
+            .iter()
+            .find(|(n, _)| *n == id)
+            .unwrap()
+            .1;
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: rect.x + rect.width / 2,
+            row: rect.y + rect.height / 2,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn map_click_selects_and_double_click_uses_enter_navigation() {
+        let (mut app, a, b, child) = mouse_map_fixture();
+        let mut term = Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+        assert_eq!(app.left_id(), Some(a));
+        let click = tile_click(&app, b);
+        let now = Instant::now();
+        assert!(matches!(
+            app.event(Event::Mouse(click), now),
+            Some(Action::None)
+        ));
+        assert_eq!(app.left_id(), Some(b));
+        assert_eq!(app.nav.scope, 0);
+        let release = MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            ..click
+        };
+        assert!(app.event(Event::Mouse(release), now).is_none());
+        term.draw(|f| app.draw(f)).unwrap();
+        assert!(app.mouse(click, now + Duration::from_millis(100)));
+        assert_eq!(app.nav.scope, b);
+        assert_eq!(app.left_id(), Some(child));
+        assert!(app.last_map_click.is_none());
+        app.key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+        assert_eq!(app.nav.scope, 0);
+        assert_eq!(app.left_id(), Some(b));
+
+        // Single click and Enter still use the same open action.
+        term.draw(|f| app.draw(f)).unwrap();
+        assert!(app.mouse(tile_click(&app, b), now + Duration::from_secs(1)));
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.nav.scope, b);
+    }
+
+    #[test]
+    fn map_mouse_ignores_hidden_tiles_overlays_and_non_tile_input() {
+        let (mut app, a, b, _) = mouse_map_fixture();
+        let mut term = Terminal::new(ratatui::backend::TestBackend::new(60, 20)).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+        let now = Instant::now();
+        let click = tile_click(&app, b);
+        let key = |c| KeyEvent::new(c, KeyModifiers::NONE);
+        for toggle in [KeyCode::Char('i'), KeyCode::Char('/'), KeyCode::F(1)] {
+            app.key(key(toggle));
+            term.draw(|f| app.draw(f)).unwrap();
+            assert!(!app.viewport.map_visible.get());
+            assert!(!app.mouse(click, now));
+            assert_eq!(app.left_id(), Some(a));
+            assert_eq!(app.nav.scope, 0);
+            app.key(key(if toggle == KeyCode::Char('i') {
+                toggle
+            } else {
+                KeyCode::Esc
+            }));
+            term.draw(|f| app.draw(f)).unwrap();
+            assert!(app.viewport.map_visible.get());
+        }
+        let outside = MouseEvent {
+            column: 0,
+            row: 3,
+            ..click
+        };
+        assert!(!app.mouse(outside, now));
+        for kind in [
+            MouseEventKind::Down(MouseButton::Right),
+            MouseEventKind::Moved,
+            MouseEventKind::ScrollDown,
+        ] {
+            assert!(!app.mouse(MouseEvent { kind, ..click }, now));
+        }
+        assert!(!app.mouse(
+            MouseEvent {
+                modifiers: KeyModifiers::CONTROL,
+                ..click
+            },
+            now
+        ));
+        assert_eq!(app.left_id(), Some(a));
+        app.key(key(KeyCode::Char('2')));
+        term.draw(|f| app.draw(f)).unwrap();
+        assert!(!app.mouse(click, now));
+        app.key(key(KeyCode::Char('1')));
+        term.draw(|f| app.draw(f)).unwrap();
+        let click = tile_click(&app, b);
+        assert!(app.mouse(click, now));
+        assert_eq!(app.left_id(), Some(b));
+    }
+
+    #[test]
+    fn double_click_requires_same_tile_and_uninterrupted_geometry() {
+        let (mut app, a, b, _) = mouse_map_fixture();
+        let mut term = Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+        let first = tile_click(&app, a);
+        let second = tile_click(&app, b);
+        let now = Instant::now();
+        assert!(app.mouse(first, now));
+        assert!(app.mouse(second, now + Duration::from_millis(100)));
+        assert_eq!(app.nav.scope, 0);
+        assert_eq!(app.left_id(), Some(b));
+        assert!(app.mouse(second, now + Duration::from_millis(501)));
+        assert_eq!(app.nav.scope, 0); // outside the double-click interval
+        assert!(app.event(Event::Resize(80, 24), now).is_some());
+        assert!(!app.mouse(second, now + Duration::from_millis(550)));
+        term.draw(|f| app.draw(f)).unwrap();
+        assert!(app.mouse(second, now + Duration::from_millis(600)));
+        assert_eq!(app.nav.scope, 0); // resize reset even with identical geometry
+        assert!(!app.mouse(
+            MouseEvent {
+                kind: MouseEventKind::Drag(MouseButton::Left),
+                ..second
+            },
+            now
+        ));
+        assert!(app.mouse(second, now + Duration::from_millis(650)));
+        assert_eq!(app.nav.scope, 0);
+        app.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert!(app.mouse(second, now + Duration::from_millis(700)));
+        assert_eq!(app.nav.scope, 0);
+        // A distant click within a large tile is still a separate selection.
+        let rect = app
+            .viewport
+            .map_tiles
+            .borrow()
+            .iter()
+            .find(|(n, _)| *n == b)
+            .unwrap()
+            .1;
+        let far = MouseEvent {
+            column: rect.x,
+            row: rect.y,
+            ..second
+        };
+        assert!(far.column.abs_diff(second.column) > 1 || far.row.abs_diff(second.row) > 1);
+        assert!(app.mouse(far, now + Duration::from_millis(750)));
+        assert_eq!(app.nav.scope, 0);
+        assert!(app.mouse(far, now + Duration::from_millis(800)));
+        assert_eq!(app.nav.scope, b);
+    }
+
     #[test]
     fn navigation_search_and_render() {
         let mut g = Graph::new("demo".into());

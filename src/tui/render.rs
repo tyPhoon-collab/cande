@@ -176,6 +176,7 @@ impl App {
             Line::raw("Actions depend on the current view. In search, type normally."),
             Line::raw("Search: arrows, Tab/Shift+Tab, Ctrl+N/P select; Enter jump; Esc cancel."),
             Line::raw("Help: arrows / PgUp / PgDn scroll; Esc or F1 close."),
+            Line::raw("Treemap: click selects a tile; double-click opens it."),
             Line::raw(""),
         ];
         lines.extend(keys::help().map(Line::raw));
@@ -220,8 +221,16 @@ impl App {
             ]);
         } else {
             hints.extend([
-                "arrows/hjkl move".into(),
-                keys::hint(Open, "open"),
+                if self.viewport.map_visible.get() {
+                    "click/arrows/hjkl select".into()
+                } else {
+                    "arrows/hjkl move".into()
+                },
+                if self.viewport.map_visible.get() {
+                    "Enter/double-click open".into()
+                } else {
+                    keys::hint(Open, "open")
+                },
                 keys::hint(Back, "back"),
                 keys::hint(Next, "next"),
             ]);
@@ -231,6 +240,7 @@ impl App {
         hints.join(" · ")
     }
     pub(super) fn draw(&self, frame: &mut Frame) {
+        self.viewport.map_visible.set(false);
         let bounds = frame.area();
         let sections = Layout::default()
             .direction(Direction::Vertical)
@@ -365,6 +375,9 @@ impl App {
             let area = workspace.main.unwrap_or(body);
             let tiles = self.product_map.visible_tiles(area, &ids);
             if let Some(area) = workspace.main {
+                self.viewport
+                    .map_visible
+                    .set(!self.help_open && self.search.is_none());
                 self.product_map.draw(
                     frame,
                     area,
